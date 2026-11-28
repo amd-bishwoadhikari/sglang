@@ -322,6 +322,8 @@ class GroupCoordinator:
     ca_comm: Optional[Any]  # Custom allreduce communicator
     torch_symm_mem_comm: Optional[Any]  # Torch symm mem communicator
     mq_broadcaster: Optional[Any]  # shared memory broadcaster
+    # Copy-engine all-reduce of a two-rank TP group (init_sdma_all_reduce)
+    sdma_comm: Optional[Any] = None
 
     def __init__(
         self,
@@ -596,6 +598,26 @@ class GroupCoordinator:
             self.mq_broadcaster = MessageQueue.create_from_process_group(
                 self.cpu_group, 1 << 22, 6
             )
+
+    def init_sdma_all_reduce(self, hidden_size: int) -> None:
+        """Create the copy-engine all-reduce for all-reduces of ``hidden_size``
+        columns (device_communicators/sdma_all_reduce.py). Collective over the
+        group: if any rank fails, every rank keeps ``sdma_comm`` None."""
+        if not is_hip() or self.world_size != 2:
+            logger.warning(
+                "SGLANG_ROCM_SDMA_ALL_REDUCE needs a two-rank group on ROCm; "
+                "group %s has %d ranks: not created",
+                self.unique_name,
+                self.world_size,
+            )
+            return
+        from sglang.srt.distributed.device_communicators.sdma_all_reduce import (
+            create_sdma_all_reduce,
+        )
+
+        self.sdma_comm = create_sdma_all_reduce(
+            self.cpu_group, self.device, hidden_size
+        )
 
     def __repr__(self):
         return (
@@ -2107,6 +2129,7 @@ class GroupCoordinator:
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
         self.ca_comm = None
+        self.sdma_comm = None
         if self.cpu_group is not None:
             from sglang.srt.distributed.device_communicators.symm_workspace import (
                 close_group_symm_workspaces,
