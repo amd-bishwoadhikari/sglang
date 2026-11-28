@@ -376,9 +376,13 @@ def _init_parallel_groups(
 
 
 def init_layer_runtime(*, model_config: ModelConfig) -> None:
-    """Size the DP gathered buffer and resolve layernorm SP from the model."""
+    """Size the DP gathered buffer, resolve layernorm SP and create the optional
+    TP copy-engine all-reduce from the model."""
     init_dp_gathered_buffer(model_config)
     initialize_layernorm_sp(model_config=model_config)
+    if envs.SGLANG_ROCM_SDMA_ALL_REDUCE.get():
+        # Before the model loads, so that KV-cache sizing sees its buffers.
+        get_tp_group().init_sdma_all_reduce(model_config.hidden_size)
 
 
 def _prewarm_nccl() -> None:

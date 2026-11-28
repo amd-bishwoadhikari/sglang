@@ -1198,6 +1198,18 @@ class Envs:
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.
     SGLANG_ROCM_QUICK_REDUCE_INT8_BELOW_MB = EnvInt(64)
+    # Copy-engine all-reduce of a two-rank TP group
+    # (device_communicators/sdma_all_reduce.py), created at startup when set. Its
+    # INT4 payload is lossy like QuickReduce INT4; _EXACT carries bf16 instead.
+    SGLANG_ROCM_SDMA_ALL_REDUCE = EnvBool(False)
+    # Rows per all-reduce that each of its receive slots holds.
+    SGLANG_ROCM_SDMA_ALL_REDUCE_MAX_TOKENS = EnvInt(24576)
+    # Poll cap of its wait kernel, about 120 ns per poll (5e8: about 60 s). A wait
+    # that reaches the cap consumes a stale slot; the caller sees it as a timeout.
+    SGLANG_ROCM_SDMA_ALL_REDUCE_SPINS = EnvInt(500_000_000)
+    # Diagnostic: checksum every output so that callers can compare the ranks.
+    SGLANG_ROCM_SDMA_ALL_REDUCE_CHECK = EnvBool(False)
+    SGLANG_ROCM_SDMA_ALL_REDUCE_EXACT = EnvBool(False)
     # Use reduce_scatter (instead of all_reduce + dp_scatter) for the equal-chunk
     # MAX_LEN DP-MoE combine. Default ON for ROCm/HIP (uses the aiter custom
     # symmetric-memory kernel), OFF elsewhere (would fall back to RCCL); override
