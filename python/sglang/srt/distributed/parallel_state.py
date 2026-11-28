@@ -324,6 +324,10 @@ class GroupCoordinator:
     mq_broadcaster: Optional[Any]  # shared memory broadcaster
     # Copy-engine all-reduce of a two-rank TP group (init_sdma_all_reduce)
     sdma_comm: Optional[Any] = None
+    # Set while an overlap runner owns this group's all-reduces (the TP-only
+    # prefill two-batch overlap): called as hook(input_, impl), where impl is
+    # the stock all-reduce; the fused all-reduce + norm paths step aside.
+    overlap_all_reduce: Optional[Callable[..., torch.Tensor]] = None
 
     def __init__(
         self,
@@ -740,6 +744,15 @@ class GroupCoordinator:
                 yield graph_capture_context
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        if (
+            self.overlap_all_reduce is not None
+            and self.world_size > 1
+            and not input_.is_cpu
+        ):
+            return self.overlap_all_reduce(input_, self._all_reduce_impl)
+        return self._all_reduce_impl(input_)
+
+    def _all_reduce_impl(self, input_: torch.Tensor) -> torch.Tensor:
         """
         User-facing all-reduce function before we actually call the
         all-reduce operation.
@@ -886,6 +899,8 @@ class GroupCoordinator:
         eps: float,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
         """Attempt fused all-reduce + RMSNorm via custom all-reduce communicator. ROCm/HIP Only"""
+        if self.overlap_all_reduce is not None:
+            return None
         ca_comm = self.ca_comm
         if ca_comm is None or getattr(ca_comm, "disabled", True):
             return None
@@ -966,6 +981,8 @@ class GroupCoordinator:
         caller can skip the post-kernel scale transpose.
         """
         if not (is_hip() and (is_gfx95_supported() or is_gfx942_supported())):
+            return None
+        if self.overlap_all_reduce is not None:
             return None
 
         ca_comm = self.ca_comm

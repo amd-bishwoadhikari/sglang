@@ -509,7 +509,9 @@ class TestFusedArRmsStageSelection(CustomTestCase):
         ca_comm = types.SimpleNamespace(
             disabled=False, custom_fused_ar_rms=MagicMock(return_value=None)
         )
-        group = types.SimpleNamespace(ca_comm=ca_comm, world_size=world_size)
+        group = types.SimpleNamespace(
+            ca_comm=ca_comm, world_size=world_size, overlap_all_reduce=None
+        )
         x = torch.empty(m, n, dtype=torch.bfloat16)
         GroupCoordinator.fused_allreduce_rmsnorm(group, x, x, x[0], 1e-6)
         return ca_comm.custom_fused_ar_rms.call_args.args[4]

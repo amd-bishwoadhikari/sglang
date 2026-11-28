@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import logging
 from dataclasses import replace
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence
+from fractions import Fraction
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 import torch
+import torch.distributed as dist
 
 from sglang.srt.batch_overlap.operations import (
+    _resolve_tbo_child_contexts,
     execute_operations,
     execute_overlapped_operations,
 )
@@ -21,6 +25,7 @@ from sglang.srt.layers.layer_boundary import (
 )
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.stream import ResidualStream
+from sglang.srt.layers.layernorm_sp import layernorm_sp_enabled
 from sglang.srt.layers.moe import (
     get_deepep_mode,
     get_moe_a2a_backend,
@@ -37,7 +42,11 @@ from sglang.srt.layers.moe.token_dispatcher import (
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, compute_position
-from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.model_executor.forward_context import (
+    get_attn_backend,
+    get_forward_context,
+    set_forward_context,
+)
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
     attention_backends,
@@ -46,6 +55,11 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.speculative.spec_info import SpecInput
 from sglang.srt.utils import BumpAllocator, empty_context, is_hip
+
+try:
+    from greenlet import greenlet
+except ImportError:  # optional: only the TP-only prefill overlap below uses it
+    greenlet = None
 
 if TYPE_CHECKING:
     from sglang.srt.batch_overlap.single_batch_overlap import CombineOverlapArgs
@@ -97,6 +111,27 @@ def compute_split_seq_index(
         raise NotImplementedError()
 
 
+def _split_ratio(total_tokens: int) -> Tuple[int, int]:
+    """(num, den): the first child takes num/den of the tokens. 1/2, except
+    for a big batch of the TP-only prefill overlap (SGLANG_TP_PREFILL_TBO_BIG_*)."""
+    if (
+        tp_prefill_tbo_enabled()
+        and total_tokens >= envs.SGLANG_TP_PREFILL_TBO_BIG_TOKENS.get()
+    ):
+        ratio = Fraction(envs.SGLANG_TP_PREFILL_TBO_BIG_RATIO.get())
+        if not 0 < ratio < 1:
+            raise ValueError(
+                f"SGLANG_TP_PREFILL_TBO_BIG_RATIO {ratio} is not in (0, 1)"
+            )
+        return ratio.numerator, ratio.denominator
+    return 1, 2
+
+
+def _split_tokens(total_tokens: int) -> int:
+    num, den = _split_ratio(total_tokens)
+    return total_tokens * num // den
+
+
 def _is_two_chunk_split_enabled(extend_lens: Sequence[int]) -> bool:
     if extend_lens is None:
         return False
@@ -106,9 +141,15 @@ def _is_two_chunk_split_enabled(extend_lens: Sequence[int]) -> bool:
     overall_sum = sum(extend_lens)
     threshold = get_tbo_token_distribution_threshold()
     assert threshold <= 0.5, f"{threshold=}"
-    want_two_chunk = left_sum < overall_sum * threshold or left_sum > overall_sum * (
-        1 - threshold
-    )
+    num, den = _split_ratio(overall_sum)
+    if den == 2:
+        want_two_chunk = left_sum < overall_sum * threshold or left_sum > (
+            overall_sum * (1 - threshold)
+        )
+    else:
+        # The same tolerance around the target cut instead of the half.
+        target = overall_sum * num / den
+        want_two_chunk = abs(left_sum - target) > (0.5 - threshold) * overall_sum
     if not want_two_chunk:
         return False
 
@@ -123,7 +164,7 @@ def _is_two_chunk_split_enabled(extend_lens: Sequence[int]) -> bool:
     # seq contributes >= 1 token) and cannot become empty-with-count.
     split_seq_index = _split_array_by_cum_less_than_half(extend_lens)
     child_a_batch_size = split_seq_index + 1
-    child_a_num_q_tokens = overall_sum // 2
+    child_a_num_q_tokens = _split_tokens(overall_sum)
     if child_a_batch_size > child_a_num_q_tokens:
         return False
 
@@ -140,7 +181,7 @@ def _split_extend_seqs(arr: Sequence[int]) -> int:
 def _split_array_by_cum_less_than_half(arr: Sequence[int]) -> int:
     left_sum = 0
     overall_sum = sum(arr)
-    half_sum = overall_sum // 2
+    half_sum = _split_tokens(overall_sum)
     chosen_index = 0
 
     for i in range(len(arr)):
@@ -157,11 +198,12 @@ def _split_array_by_balanced_sum(arr: Sequence[int]) -> int:
     left_sum = 0
     min_diff = float("inf")
     best_index = 0
+    num, den = _split_ratio(overall_sum)
 
     for i in range(1, len(arr)):
         left_sum += arr[i - 1]
-        right_sum = overall_sum - left_sum
-        diff = abs(left_sum - right_sum)
+        # den * |left - target cut|; |left - right| at 1/2
+        diff = abs(left_sum * den - overall_sum * num)
         if diff <= min_diff:
             min_diff = diff
             best_index = i
@@ -295,7 +337,7 @@ def compute_split_token_index(
     if forward_mode == ForwardMode.EXTEND or forward_mode == ForwardMode.MIXED:
         assert extend_seq_lens is not None
         if _is_two_chunk_split_enabled(extend_seq_lens):
-            return sum(extend_seq_lens) // 2
+            return _split_tokens(sum(extend_seq_lens))
         return sum(extend_seq_lens[:split_seq_index])
     elif forward_mode.is_target_verify() or forward_mode.is_decode():
         assert token_num_per_seq is not None
@@ -607,7 +649,7 @@ class TboForwardBatchPreparer:
     ):
         extend_seq_lens_cpu = batch.extend_seq_lens_cpu
         overall_seq_lens_sum = sum(extend_seq_lens_cpu)
-        half_seq_lens_sum = overall_seq_lens_sum // 2
+        half_seq_lens_sum = _split_tokens(overall_seq_lens_sum)
         left_last_seq_token_num = half_seq_lens_sum - sum(
             extend_seq_lens_cpu[:tbo_split_seq_index]
         )
@@ -709,7 +751,10 @@ class TboForwardBatchPreparer:
                 batch.iteration_cols, slice(start_token_index, end_token_index)
             )
 
-        attention_tp_size = get_parallel().attn_tp_size
+        # A TP-only prefill child is not sequence-sharded: no attention-TP padding.
+        attention_tp_size = (
+            1 if tp_prefill_tbo_enabled() else get_parallel().attn_tp_size
+        )
         _tbo_padded_len = (
             (end_token_index - start_token_index - 1) // attention_tp_size + 1
         ) * attention_tp_size
@@ -1243,3 +1288,345 @@ class MaybeTboDeepEPDispatcher(BaseDispatcher):
         super().clear_overlap_args()
         for inner in self._inners:
             inner.clear_overlap_args()
+
+
+# -------------------------------- TP-only prefill two-batch overlap ---------------------------------------
+#
+# With a TP-only group the all-reduces after the attention and the MoE of every
+# layer sit on the critical path of a prefill step. Two-batch overlap can hide
+# one micro-batch's all-reduce behind the other's compute, but the operations /
+# strategy machinery above is written for expert all-to-all communication that
+# the operation itself issues asynchronously. Here the layers keep their own
+# forward; what changes is who runs them:
+#   * the batch is split into two children (TboForwardBatchPreparer; their
+#     attention metadata comes from TboAttnBackend),
+#   * each child runs all layers in its own greenlet on the one compute stream,
+#   * the TP group's all-reduce is routed to TpTboRunner
+#     (GroupCoordinator.overlap_all_reduce): the reduction is enqueued on the
+#     comm stream, control switches to the other child, which issues its
+#     compute while the reduction runs; when the first child resumes, its
+#     compute stream waits for the reduction before the consumer kernels.
+# Compute of both children stays on one stream (no new races on shared
+# workspaces; child A's KV writes precede child B's attention), and the
+# all-reduces run on the comm stream in the same order on every rank. The
+# transport is the copy-engine all-reduce (sdma_all_reduce.py,
+# SGLANG_ROCM_SDMA_ALL_REDUCE), which leaves the CUs to the compute. Without a
+# healthy one no batch is split, and every batch that is not split runs the
+# stock path unchanged.
+
+_tp_tbo_stats = {"batches": 0}
+_tp_tbo_unsupported_logged = False
+
+
+def tp_prefill_tbo_enabled() -> bool:
+    """SGLANG_ENABLE_TP_PREFILL_TBO on a topology it supports: TP only (no
+    attention DP or CP, PP, expert all-to-all or layernorm SP) and without
+    --enable-two-batch-overlap, which owns the TBO machinery there."""
+    if not envs.SGLANG_ENABLE_TP_PREFILL_TBO.get():
+        return False
+    if greenlet is None:
+        raise ImportError(
+            "SGLANG_ENABLE_TP_PREFILL_TBO=1 needs the greenlet package "
+            "(pip install greenlet)"
+        )
+    parallel = get_parallel()
+    supported = (
+        not is_tbo_enabled()
+        and parallel.attn_dp_size == 1
+        and parallel.attn_cp_size == 1
+        and parallel.pp_size == 1
+        and get_moe_a2a_backend().is_none()
+        and not layernorm_sp_enabled()
+    )
+    global _tp_tbo_unsupported_logged
+    if not supported and not _tp_tbo_unsupported_logged:
+        _tp_tbo_unsupported_logged = True
+        logger.warning(
+            "SGLANG_ENABLE_TP_PREFILL_TBO is ignored: it needs a TP-only group "
+            "without --enable-two-batch-overlap, PP, attention DP / CP, expert "
+            "all-to-all or layernorm SP"
+        )
+    return supported
+
+
+def _sdma_comm():
+    """The TP group's copy-engine all-reduce, or None: not requested, failed
+    to initialize on some rank, or disabled by the health check."""
+    comm = get_parallel().tp_group.sdma_comm
+    return comm if comm is not None and not comm.disabled else None
+
+
+def tp_tbo_batch_eligible(forward_batch: ForwardBatch) -> bool:
+    """Whether a prefill batch is split into two micro-batches. Side-effect
+    free and the same on every TP rank: it reads only the batch and the
+    communicator state, which all ranks change together."""
+    if not tp_prefill_tbo_enabled():
+        return False
+    spec = forward_batch.spec_algorithm
+    # MIXED: the eager runner turns it into EXTEND before the model's
+    # prepare_forward_batch; the prefill graph runner's can_run_graph sees MIXED.
+    if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+        return False
+    if not (spec.is_none() or spec.is_dspark()):
+        return False
+    num_tokens = forward_batch.input_ids.shape[0]
+    if (
+        num_tokens < envs.SGLANG_TP_PREFILL_TBO_MIN_TOKENS.get()
+        or forward_batch.extend_seq_lens_cpu is None
+    ):
+        return False
+    comm = _sdma_comm()
+    num, den = _split_ratio(num_tokens)
+    # The bigger child must fit the communicator's receive slots.
+    bigger_child = -(-num_tokens * max(num, den - num) // den)
+    return comm is not None and bigger_child <= comm.max_tokens
+
+
+def tp_tbo_would_split(forward_batch: ForwardBatch) -> bool:
+    """For the prefill graph runner: a batch that will be split runs eager,
+    since a captured graph holds the unsplit layer stack."""
+    return forward_batch.tbo_split_seq_index is None and tp_tbo_batch_eligible(
+        forward_batch
+    )
+
+
+def _sdma_health_check() -> None:
+    """At the start of a split batch, on every TP rank. The first one picks the
+    comm stream; later ones read the previous split batch's wait timeouts (an
+    all-reduce whose peer was late consumed a stale slot) and, in check mode,
+    compare the ranks' output checksums. A fault disables the copy-engine
+    all-reduce on every rank (the all-gather is the agreement); no batch is
+    split afterwards."""
+    comm = _sdma_comm()
+    if comm is None:
+        return
+    group = get_parallel().tp_group.cpu_group
+    if comm.comm_stream is None:
+        try:
+            found = comm.pick_comm_stream(torch.cuda.current_stream())
+        except Exception as e:  # this rank must still reach the gather below
+            logger.warning("TP TBO: comm stream probe failed: %r", e)
+            found = False
+        verdicts = [None, None]  # two ranks (sdma_all_reduce.WORLD_SIZE)
+        dist.all_gather_object(verdicts, found, group=group)
+        if not all(verdicts):
+            comm.disabled = True
+            logger.error(
+                "TP TBO: no stream runs concurrently with the compute stream on "
+                "rank(s) %s: copy-engine all-reduce disabled, using the stock "
+                "all-reduce",
+                [i for i, v in enumerate(verdicts) if not v],
+            )
+        return
+    health = comm.poll_health()
+    if health is None:
+        return
+    gathered = [None, None]
+    dist.all_gather_object(gathered, health, group=group)
+    if any(g[0] for g in gathered):
+        comm.disabled = True
+        logger.error(
+            "TP TBO: copy-engine all-reduce wait timeouts %s since the last split "
+            "batch: disabled, using the stock all-reduce from now on",
+            [g[0] for g in gathered],
+        )
+    elif comm.check:
+        if gathered[0][1] != gathered[1][1]:
+            comm.disabled = True
+            logger.error(
+                "TP TBO: copy-engine all-reduce outputs differ between the TP "
+                "ranks after %d all-reduces: disabled",
+                gathered[0][2],
+            )
+        elif _tp_tbo_stats["batches"] % 50 == 0:
+            logger.info(
+                "TP TBO: copy-engine all-reduce check: %d all-reduces, outputs "
+                "bit-identical on both ranks",
+                gathered[0][2],
+            )
+
+
+def prepare_tp_tbo_batch(forward_batch: ForwardBatch) -> None:
+    """Split an eager prefill batch into two children when it is eligible.
+    Call from the model's prepare_forward_batch, before the attention metadata
+    is planned."""
+    if (
+        forward_batch.tbo_split_seq_index is not None
+        or forward_batch.forward_mode != ForwardMode.EXTEND
+        or not tp_tbo_batch_eligible(forward_batch)
+    ):
+        return
+    _sdma_health_check()
+    if not tp_tbo_batch_eligible(forward_batch):  # the check may have disabled it
+        return
+    num_tokens = forward_batch.input_ids.shape[0]
+    extend_lens = forward_batch.extend_seq_lens_cpu
+    forward_batch.tbo_split_seq_index = compute_split_seq_index(
+        forward_batch.forward_mode, num_tokens, extend_lens, None
+    )
+    TboForwardBatchPreparer.prepare(batch=forward_batch)
+    _tp_tbo_stats["batches"] += 1
+    batches = _tp_tbo_stats["batches"]
+    if _tbo_debug or batches <= 3 or batches % 200 == 0:
+        logger.info(
+            "TP TBO: split %d tokens (seqs %s) at seq %d; batches so far %d",
+            num_tokens,
+            list(extend_lens),
+            forward_batch.tbo_split_seq_index,
+            batches,
+        )
+
+
+class TpTboRunner:
+    """Two greenlets, one per micro-batch, switching at every TP all-reduce."""
+
+    def __init__(self, sdma, ctxs):
+        self.sdma = sdma
+        self.comm = sdma.comm_stream
+        self.ctxs = ctxs
+        self.greenlets = [None, None]
+        self.current = 0
+        # Three events for the whole step instead of two per all-reduce: every
+        # live hipEvent holds an HSA signal, and thousands in flight ran the
+        # process out of them. A wait captures the record that precedes it in
+        # issue order, so re-recording later does not move an earlier wait.
+        # `done` is per child: the other child records its own all-reduce's
+        # completion before this one resumes.
+        self.ready = torch.cuda.Event()
+        self.done = [torch.cuda.Event(), torch.cuda.Event()]
+
+    def _yield_to_other(self) -> None:
+        me = self.current
+        other = self.greenlets[1 - me]
+        if other is None or other.dead:
+            return
+        self.current = 1 - me
+        other.switch()
+        self.current = me
+        set_forward_context(self.ctxs[me])
+
+    def all_reduce(self, input_: torch.Tensor, impl) -> torch.Tensor:
+        # No record_stream: input_ stays referenced by the suspended caller
+        # until compute has waited for `done`, and `out` (allocated on the comm
+        # stream) can only be handed out again to a later all-reduce, which
+        # starts after all compute issued before it (the ready event), this
+        # out's consumers included.
+        me = self.current
+        compute = torch.cuda.current_stream()
+        self.ready.record(compute)
+        self.comm.wait_event(self.ready)
+        with torch.cuda.stream(self.comm):
+            if self.sdma.supports(input_):
+                out = self.sdma.all_reduce(input_)
+            else:
+                out = impl(input_)
+        self.done[me].record(self.comm)
+        self._yield_to_other()
+        compute.wait_event(self.done[me])
+        return out
+
+
+def _run_tp_tbo_layers(layers, parts, aux_hidden_states, sdma):
+    """Run both children through all layers. A child captures the aux hidden
+    states of the layers flagged ``_is_layer_to_capture`` (speculative draft
+    input) into its own list; the two lists, whose rows are the two contiguous
+    token ranges, are concatenated into ``aux_hidden_states`` in capture order."""
+    from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+
+    ctx0 = get_forward_context()
+    ctxs = [
+        replace(
+            ctx_i if ctx_i is not None else ctx0,
+            moe_num_token_non_padded=part["forward_batch"].moe_num_token_non_padded,
+            tbo_parent_token_range=part["forward_batch"].tbo_parent_token_range,
+            tbo_parent_dp_offset=part["forward_batch"].tbo_parent_dp_offset,
+        )
+        for ctx_i, part in zip(_resolve_tbo_child_contexts(), parts)
+    ]
+    runner = TpTboRunner(sdma, ctxs)
+    outputs = [None, None]
+    captured = [AuxHiddenStateList(), AuxHiddenStateList()]
+
+    def body(i):
+        set_forward_context(ctxs[i])
+        part = parts[i]
+        hidden_states = part["hidden_states"]
+        for layer in layers:
+            capture = getattr(layer, "_is_layer_to_capture", False)
+            hidden_states = layer(
+                positions=part["positions"],
+                hidden_states=hidden_states,
+                forward_batch=part["forward_batch"],
+                captured_last_layer_outputs=captured[i] if capture else None,
+            )
+        outputs[i] = dict(
+            positions=part["positions"],
+            hidden_states=hidden_states,
+            forward_batch=part["forward_batch"],
+            tbo_subbatch_index=part["tbo_subbatch_index"],
+        )
+
+    runner.greenlets = [greenlet(functools.partial(body, i)) for i in (0, 1)]
+    tp_group = get_parallel().tp_group
+    tp_group.overlap_all_reduce = runner.all_reduce
+    try:
+        runner.greenlets[0].switch()
+        # A finished greenlet returns to this one; resume whoever is suspended.
+        for g in runner.greenlets:
+            while not g.dead:
+                g.switch()
+    finally:
+        tp_group.overlap_all_reduce = None
+        set_forward_context(ctx0)
+    assert len(captured[0]) == len(captured[1]), (len(captured[0]), len(captured[1]))
+    for first, second in zip(*captured):
+        aux_hidden_states.append(torch.cat([first, second], dim=0))
+    return outputs
+
+
+def model_forward_tp_tbo(
+    layers,
+    positions: torch.Tensor,
+    forward_batch: ForwardBatch,
+    hidden_states: torch.Tensor,
+    aux_hidden_states,
+) -> torch.Tensor:
+    """model_forward_stages for a TP-only group: split, run the two children
+    through all layers with overlapped all-reduces, merge."""
+    sdma = _sdma_comm()
+    # prepare_tp_tbo_batch split the batch only with a healthy communicator
+    # whose comm stream was picked.
+    assert sdma is not None and sdma.comm_stream is not None
+    stream = residual_batch.stream_of(forward_batch)
+    pending = stream.pending
+    hidden_states, residual = stream.export(hidden_states)
+    parts = _model_forward_tbo_split_inputs(
+        hidden_states=hidden_states,
+        residual=residual,
+        positions=positions,
+        forward_batch=forward_batch,
+        zero_allocator=None,
+        layer_input_rows=layers[0].attn_boundary.incoming_residual_rows,
+    )
+    for part in parts:
+        part["hidden_states"], child_stream = ResidualStream.from_handoff(
+            part["hidden_states"],
+            part.pop("residual"),
+            pending.update if pending is not None else None,
+        )
+        part["forward_batch"].residual_stream = child_stream
+    original_len = hidden_states.shape[0]
+    forward_batch.residual_stream = None
+    del pending, stream, hidden_states, residual
+
+    outputs = _run_tp_tbo_layers(layers, parts, aux_hidden_states, sdma)
+    # Read back lazily, at the start of the next split batch.
+    sdma.record_health()
+    for output in outputs:
+        output["residual"] = residual_batch.stream_of(output["forward_batch"])
+    hidden_states, forward_batch.residual_stream = _model_forward_tbo_merge_outputs(
+        *outputs, original_len
+    )
+    for output in outputs:
+        output["forward_batch"].residual_stream = None
+    return hidden_states

@@ -1189,6 +1189,17 @@ class Envs:
     # Diagnostic: checksum every output so that callers can compare the ranks.
     SGLANG_ROCM_SDMA_ALL_REDUCE_CHECK = EnvBool(False)
     SGLANG_ROCM_SDMA_ALL_REDUCE_EXACT = EnvBool(False)
+    # TP-only prefill two-batch overlap (batch_overlap/two_batch_overlap.py):
+    # prefill batches of at least _MIN_TOKENS tokens run as two micro-batches
+    # whose TP all-reduces run on the copy-engine all-reduce above, behind the
+    # other micro-batch's compute. Needs SGLANG_ROCM_SDMA_ALL_REDUCE and the
+    # greenlet package, and a model that wires it in.
+    SGLANG_ENABLE_TP_PREFILL_TBO = EnvBool(False)
+    SGLANG_TP_PREFILL_TBO_MIN_TOKENS = EnvInt(6144)
+    # Batches of at least _BIG_TOKENS tokens give the first micro-batch
+    # _BIG_RATIO of the tokens (a fraction "num/den"); smaller ones split in half.
+    SGLANG_TP_PREFILL_TBO_BIG_TOKENS = EnvInt(16384)
+    SGLANG_TP_PREFILL_TBO_BIG_RATIO = EnvStr("7/10")
     # Use reduce_scatter (instead of all_reduce + dp_scatter) for the equal-chunk
     # MAX_LEN DP-MoE combine. Default ON for ROCm/HIP (uses the aiter custom
     # symmetric-memory kernel), OFF elsewhere (would fall back to RCCL); override
