@@ -181,6 +181,8 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
             sparse_layer_ids=[1, 3],
             dense_layer_ids=[0, 2],
             skips_unused_dense_metadata=lambda: False,
+            token_to_kv_pool=object(),
+            req_to_token_pool=object(),
         )
         runner = self._runner()
         with (
@@ -194,6 +196,9 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
         self.assertIs(hybrid.dense, dense)
         self.assertIs(hybrid.sparse, fake_sparse)
         self.assertEqual(hybrid.sparse_layer_ids, [1, 3])
+        # The sparse backend's pools, which TboAttnBackend reads off its primary.
+        self.assertIs(hybrid.token_to_kv_pool, fake_sparse.token_to_kv_pool)
+        self.assertIs(hybrid.req_to_token_pool, fake_sparse.req_to_token_pool)
 
         sentinel = object()
         with (

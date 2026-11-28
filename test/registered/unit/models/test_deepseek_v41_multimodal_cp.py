@@ -121,6 +121,7 @@ class TestDSV41MultimodalCP(CustomTestCase):
             prefill_cp_bcg_input=NS(select_replay_bucket_for_batch=lambda **_: 8),
             capture_num_tokens=[8],
             _backend_can_run_prefill_cuda_graph=None,
+            _tp_prefill_tbo=False,
         )
         batch = NS(
             global_num_tokens_cpu=None,

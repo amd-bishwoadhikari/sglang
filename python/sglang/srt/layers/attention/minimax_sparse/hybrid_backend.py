@@ -17,6 +17,10 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 class MiniMaxHybridAttnBackend(AttentionBackend):
     """Combines a dense backend and a sparse backend, routing by call site."""
 
+    # The TP-only prefill overlap splits eager prefill only: the TBO child
+    # backends take no part in graph capture or replay.
+    tbo_supports_cuda_graph = False
+
     def __init__(
         self,
         dense_backend: AttentionBackend,
@@ -26,6 +30,9 @@ class MiniMaxHybridAttnBackend(AttentionBackend):
         self.dense = dense_backend
         self.sparse = sparse_backend
         self.runner_ids = dense_backend.runner_ids
+        # The sparse backend's pools, which TboAttnBackend reads off its primary.
+        self.token_to_kv_pool = sparse_backend.token_to_kv_pool
+        self.req_to_token_pool = sparse_backend.req_to_token_pool
         self.sparse_layer_ids = sparse_layer_ids
         # Let the sparse decode reuse the dense paged backend (page table + workspace).
         self.sparse.dense_backend = dense_backend

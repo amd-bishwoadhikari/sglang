@@ -53,6 +53,7 @@ import tqdm
 from sglang.kernels.ops.attention.kv_indices import (
     create_chunked_prefix_cache_kv_indices,
 )
+from sglang.srt.batch_overlap.two_batch_overlap import tp_tbo_would_split
 from sglang.srt.configs.model_config import is_kimi_k31, is_qwen4_exp
 from sglang.srt.distributed.parallel_state import graph_capture
 from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
@@ -349,6 +350,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _dcp_extend_active = False
     _kimi_k31_rocm_bcg = False
     _is_breakable_backend = False
+    # The model opts in to the TP-only prefill overlap (supports_tp_prefill_tbo).
+    _tp_prefill_tbo = False
     dllm_attention = None
 
     @property
@@ -387,6 +390,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ) == 4 or getattr(prefill_attn_backend, "fa3_upgrades_to_fa4", False)
         # --- model flags ----------------------------------------------
         self.quant_config = getattr(model_runner.model, "quant_config", None)
+        self._tp_prefill_tbo = getattr(
+            model_runner.model, "supports_tp_prefill_tbo", False
+        )
         self.is_multimodal = model_runner.model_config.is_multimodal
         self.is_dsv41_model = (
             model_runner.model_config.hf_config.model_type == "deepseek_v41"
@@ -1570,6 +1576,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return True
 
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        # A batch that the TP-only prefill overlap will split runs eager: the
+        # graph holds the unsplit layer stack. Same verdict on every TP rank.
+        if self._tp_prefill_tbo and tp_tbo_would_split(forward_batch):
+            return False
+
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (

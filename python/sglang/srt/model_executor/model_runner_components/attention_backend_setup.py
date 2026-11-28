@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
+from sglang.srt.batch_overlap.two_batch_overlap import tp_prefill_tbo_enabled
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.binding import configure_megakernel_aux
 from sglang.srt.layers.attention.attention_registry import (
@@ -110,7 +111,14 @@ def build_attention_backends(*, model_runner: ModelRunner) -> AttentionBackends:
         ),
     )
 
-    if get_exec().overlap.enable_two_batch_overlap and not model_runner.is_draft_worker:
+    # The TP-only prefill overlap splits batches of the models that opt in.
+    splits_tp_prefill = (
+        getattr(model_runner.model, "supports_tp_prefill_tbo", False)
+        and tp_prefill_tbo_enabled()
+    )
+    if (
+        get_exec().overlap.enable_two_batch_overlap or splits_tp_prefill
+    ) and not model_runner.is_draft_worker:
         attn_backend = TboAttnBackend.init_new(
             lambda: _build_resolved_backend(
                 model_runner=model_runner,

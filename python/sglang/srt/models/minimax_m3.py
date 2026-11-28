@@ -30,7 +30,12 @@ from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
     swiglu_oai_mxfp8,
     swiglu_oai_mxfp8_deepgemm,
 )
-from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
+from sglang.srt.batch_overlap.two_batch_overlap import (
+    model_forward_stages,
+    model_forward_tp_tbo,
+    prepare_tp_tbo_batch,
+    tp_prefill_tbo_enabled,
+)
 from sglang.srt.configs.model_config import (
     get_minimax_sparse_disable_value_layer_ids,
     get_minimax_sparse_layer_ids,
@@ -1970,7 +1975,11 @@ class MiniMaxM3Model(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
-        if forward_batch.can_run_tbo:
+        if forward_batch.can_run_tbo and tp_prefill_tbo_enabled():
+            hidden_states = model_forward_tp_tbo(
+                self.layers, positions, forward_batch, hidden_states, aux_hidden_states
+            )
+        elif forward_batch.can_run_tbo:
             hidden_states = model_forward_stages(
                 layers=self.layers,
                 enable_tbo=True,
@@ -2029,6 +2038,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
         "index_qkv_proj": ["index_q_proj", "index_k_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
+    # SGLANG_ENABLE_TP_PREFILL_TBO: prepare_forward_batch splits big prefill
+    # batches and MiniMaxM3Model.forward runs them with model_forward_tp_tbo.
+    supports_tp_prefill_tbo = True
 
     def __init__(
         self,
@@ -2140,6 +2152,10 @@ class MiniMaxM3SparseForCausalLM(nn.Module):
 
             # Decode and verify batches up to 341 rows at hidden 6144.
             register_fused_all_reduce_comm(max_push_size=4 * 1024 * 1024)
+
+    def prepare_forward_batch(self, forward_batch: ForwardBatch) -> None:
+        # The eager runner calls this before planning the attention metadata.
+        prepare_tp_tbo_batch(forward_batch)
 
     @torch.no_grad()
     def forward(

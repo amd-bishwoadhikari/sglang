@@ -7,6 +7,7 @@ from typing import Iterable, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.srt.batch_overlap.two_batch_overlap import prepare_tp_tbo_batch
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import (
@@ -76,6 +77,8 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         "index_qkv_proj": ["index_q_proj", "index_k_proj"],
         "gate_up_proj": ["gate_proj", "up_proj"],
     }
+    # SGLANG_ENABLE_TP_PREFILL_TBO, as MiniMaxM3SparseForCausalLM.
+    supports_tp_prefill_tbo = True
     encoder_media_processor_config = EncoderMediaProcessorConfig(
         preserve_media_metadata=True, preprocess_off_event_loop=True
     )
@@ -291,6 +294,10 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         if list(layer_ids) != sorted(set(layer_ids)):
             raise ValueError("MiniMax DFlash capture taps must be unique and sorted")
         self.set_dspark_layers_to_capture(layer_ids)
+
+    def prepare_forward_batch(self, forward_batch: ForwardBatch) -> None:
+        # The eager runner calls this before planning the attention metadata.
+        prepare_tp_tbo_batch(forward_batch)
 
     def forward(
         self,

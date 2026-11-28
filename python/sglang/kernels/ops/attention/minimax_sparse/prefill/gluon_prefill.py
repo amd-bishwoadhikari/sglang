@@ -282,7 +282,9 @@ def _build_gluon_sparse_bt_prefill_kernel(
     tl.store(sparse_ctx_ptr + pid_n, ctx_len)
 
 
-_META_CACHE: Optional[tuple] = None
+# Newest last, at most two: the two micro-batches of a split prefill batch
+# (two-batch overlap) alternate layers, and one slot would rebuild every layer.
+_META_CACHE: list = []
 
 _BT_OUT_CACHE: Optional[tuple] = None
 
@@ -301,9 +303,8 @@ def _build_gluon_prefill_meta(
     seq_lens_cpu: torch.Tensor,
     total_q: int,
 ):
-    global _META_CACHE, _BT_OUT_CACHE
-    if _META_CACHE is not None:
-        (k_cu, k_prefix, k_seq, k_total_q), cached = _META_CACHE
+    global _BT_OUT_CACHE
+    for (k_cu, k_prefix, k_seq, k_total_q), cached in _META_CACHE:
         if (
             k_cu is cu_seqlens
             and k_prefix is prefix_lens
@@ -341,7 +342,8 @@ def _build_gluon_prefill_meta(
 
     meta = (req_id, abs_pos, page_start, page_req, page_pos, total_pages)
     _BT_OUT_CACHE = None  # new forward: no block table can be valid anymore
-    _META_CACHE = ((cu_seqlens, prefix_lens, seq_lens, total_q), meta)
+    _META_CACHE.append(((cu_seqlens, prefix_lens, seq_lens, total_q), meta))
+    del _META_CACHE[:-2]
     return meta
 
 
