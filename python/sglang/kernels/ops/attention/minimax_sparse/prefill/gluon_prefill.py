@@ -633,7 +633,10 @@ def _gluon_sparse_prefill_per_kv_head(
     runs as its own single-KV-head prefill over its GQA group of q heads. With the pair
     kernel the forward metadata is built once and every head reads its q slice and writes
     its O (or fp8 O and scales for ``out_quant``) slice in place. NVFP4 runs head by head
-    through the full single-head path (bf16 O), which splits a batch past the scratch cap."""
+    through the full single-head path (bf16 O), which splits a batch past the scratch cap.
+
+    On the pair kernel, raises GluonPrefillUnavailableError before any head runs when
+    its 32-bit buffer offsets cannot reach all of q (and so of a bf16 O)."""
     num_kv_heads = _num_kv_heads(k_cache)
     assert topk_idx.shape[0] == num_kv_heads, (
         f"gluon prefill expects topk_idx [{num_kv_heads}, total_q, topk], "
@@ -661,6 +664,15 @@ def _gluon_sparse_prefill_per_kv_head(
             )
         return out
 
+    # Each head's views keep the full-width row stride, so their span grows with all
+    # the q heads. q is read, and a bf16 O (q's layout) written, through buffer
+    # offsets. The fp8 O is stored through 64-bit pointers; what limits it is its i32
+    # index row * stride_q8_n, which reaches 2^31 at twice the rows q's span allows.
+    if not pair.view_fits_buffer_offsets(q[:, :group]):
+        raise GluonPrefillUnavailableError(
+            f"gluon prefill q of {total_q} rows x {num_q_heads} heads spans more than "
+            "the pair kernel's 32-bit buffer offsets reach"
+        )
     cu_seqlens, seq_lens = kwargs["cu_seqlens"], kwargs["seq_lens"]
     seq_lens_cpu = kwargs["seq_lens_cpu"]
     sm_scale, k_scale, v_scale = (

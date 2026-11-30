@@ -365,6 +365,18 @@ def can_use_pair_prefill(q: torch.Tensor, fp8_pool: bool) -> bool:
     )
 
 
+def view_fits_buffer_offsets(view: torch.Tensor) -> bool:
+    """Whether 32-bit byte offsets from ``view``'s base reach its last element.
+
+    ``buffer_load`` and ``buffer_store`` take a 32-bit offset from the base pointer and
+    the buffer's default bound is 2^31 - 2 bytes; an access past it does nothing, so the
+    view fits when its span is at most that. The span is that of
+    ``nvfp4_gfx950.fits_buffer_offsets``, for one tensor.
+    """
+    span = 1 + sum((n - 1) * s for n, s in zip(view.shape, view.stride()))
+    return view.element_size() * span <= 2**31 - 2
+
+
 def pair_sparse_prefill(
     q: torch.Tensor,  # [total_q, 16, 128] bf16
     k_scratch: torch.Tensor,  # bf16 SHUFFLE K pages from gluon_prefill
@@ -433,7 +445,21 @@ def pair_sparse_prefill_into(
     out_fp8: bool,
 ) -> None:
     """The pair kernel over caller-owned views: q, O, the fp8 O and its scales may be head
-    slices of the full-width tensors, so several KV heads fill one output without copies."""
+    slices of the full-width tensors, so several KV heads fill one output without copies.
+
+    The last dimensions must have unit stride (asserted). q, and a bf16 O, go through
+    32-bit buffer offsets that must reach their views (``view_fits_buffer_offsets``).
+    Only the several-KV-head caller checks that; ``pair_sparse_prefill``, for one KV
+    head, does not and keeps the limit it had.
+    """
+    assert q.stride(-1) == out.stride(-1) == topk_rows.stride(-1) == 1, (
+        "pair prefill needs unit last-dim strides on q, out and topk_rows, got "
+        f"{q.stride(-1)}, {out.stride(-1)}, {topk_rows.stride(-1)}"
+    )
+    assert not out_fp8 or q8.stride(-1) == scale.stride(-1) == 1, (
+        "pair prefill needs unit last-dim strides on q8 and scale, got "
+        f"{q8.stride(-1)}, {scale.stride(-1)}"
+    )
     total_q, num_heads, head_dim = q.shape
     topk = topk_rows.shape[1]
     num_pairs = triton.cdiv(total_q, 2)
