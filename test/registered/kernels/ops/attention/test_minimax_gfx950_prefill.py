@@ -28,7 +28,10 @@ from sglang.kernels.ops.attention.minimax_sparse.prefill.topk_sparse import (
     flash_prefill_with_gqa_share_sparse,
 )
 from sglang.srt.layers.attention.minimax_sparse_ops import minimax_sparse
-from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import msa_v1_page_row_bytes
+from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import (
+    MiniMaxM3Nvfp4MainKVPool,
+    msa_v1_page_row_bytes,
+)
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.quant_ref_utils import nvfp4_kv_quantize
@@ -41,6 +44,10 @@ E2M1_MAG = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
 BLOCK = 128
 TOPK = 16
 NUM_Q_HEADS = 16  # 64 heads at tp4, one KV head per rank
+# tp2: 32 q heads and 2 of the 4 KV heads per rank, each KV head with its own top-k
+TP2_Q_HEADS, TP2_KV_HEADS = 32, 2
+# tp1: all 64 q heads and 4 KV heads
+TP1_Q_HEADS, TP1_KV_HEADS = 64, 4
 
 pytestmark = pytest.mark.skipif(
     not (torch.cuda.is_available() and is_gfx95_supported()),
@@ -80,6 +87,11 @@ def _topk(q_len: int, seq: int, b: dict, init: int = 0, local: int = 1) -> torch
         all_seqblock_q=b["all_b"], q_scale=1.0, k_scale=1.0, page_size=BLOCK,
     )  # fmt: skip
     return topk
+
+
+def _topk_per_kv_head(q_len: int, seq: int, b: dict, num_kv_heads: int) -> torch.Tensor:
+    """[num_kv_heads, q_len, topk]: each KV head selects its own blocks."""
+    return torch.cat([_topk(q_len, seq, b) for _ in range(num_kv_heads)])
 
 
 @pytest.mark.parametrize(
@@ -322,6 +334,129 @@ def test_gluon_prefill_on_fp8_kv_matches_triton(
 @pytest.mark.skipif(
     gluon_prefill.pa_decode_gluon is None, reason="aiter Gluon paged attention"
 )
+@pytest.mark.parametrize("prefix,q_len", [(20000, 300), (4096, 2048)])
+@pytest.mark.parametrize("kv_dtype", [FP8, torch.bfloat16], ids=["fp8", "bf16"])
+@pytest.mark.parametrize("pair_min_tokens", [1 << 30, 1], ids=["decode", "pair"])
+@pytest.mark.parametrize(
+    "num_q_heads,num_kv_heads",
+    [(TP2_Q_HEADS, TP2_KV_HEADS), (TP1_Q_HEADS, TP1_KV_HEADS)],
+    ids=["2kv", "4kv"],
+)
+def test_gluon_prefill_per_kv_head_matches_triton(
+    monkeypatch, prefix, q_len, kv_dtype, pair_min_tokens, num_q_heads, num_kv_heads
+):
+    """A pool with several KV heads per rank runs head by head: each KV head must attend
+    over its own top-k blocks and K/V with its own group of q heads, like the Triton
+    kernel."""
+    for name in ("PAIR_MIN_TOKENS_FP8", "PAIR_MIN_TOKENS_BF16"):
+        monkeypatch.setattr(gluon_prefill_pair_gfx950, name, pair_min_tokens)
+    launches = []
+    pair_into = gluon_prefill_pair_gfx950.pair_sparse_prefill_into
+    monkeypatch.setattr(
+        gluon_prefill_pair_gfx950,
+        "pair_sparse_prefill_into",
+        lambda *args: launches.append(args) or pair_into(*args),
+    )
+    seq, b = _extend(prefix, q_len)
+    topk = _topk_per_kv_head(q_len, seq, b, num_kv_heads)
+    # a head that read the other head's blocks must not pass by coincidence
+    assert not torch.equal(topk[0], topk[1])
+    q = torch.randn(q_len, num_q_heads, 128, device=DEVICE, dtype=torch.bfloat16)
+    k = (torch.randn(seq + 256, num_kv_heads, 128, device=DEVICE) * 2).to(kv_dtype)
+    v = (torch.randn(seq + 256, num_kv_heads, 128, device=DEVICE) * 2).to(kv_dtype)
+    # only an fp8 pool takes per-tensor k/v scales
+    kv_scale = 0.5 if kv_dtype == FP8 else None
+    seq_lens_cpu = torch.tensor([seq])
+
+    assert gluon_prefill.can_use_gluon_prefill(
+        q, k, v, None, BLOCK, seq_lens_cpu, None, kv_scale, kv_scale
+    )
+    out = gluon_prefill.gluon_sparse_prefill(
+        q, k, v, topk, b["r2t"], b["slot_ids"], b["cu"], b["seq_lens"], b["prefix"],
+        seq_lens_cpu, BLOCK, k_scale=kv_scale, v_scale=kv_scale,
+    ).float()  # fmt: skip
+    ref = flash_prefill_with_gqa_share_sparse(
+        q, k, v, None, b["r2t"], b["slot_ids"], topk, 1, BLOCK, b["cu"], b["seq_lens"],
+        b["prefix"], q_len, cu_seqblocks_q=b["cu_b"], max_seqblock_q=b["max_b"],
+        k_scale=kv_scale, v_scale=kv_scale,
+    ).float()  # fmt: skip
+    # one pair launch per KV head, none on the per-query kernel
+    assert len(launches) == (num_kv_heads if pair_min_tokens == 1 else 0)
+    torch.testing.assert_close(out, ref, atol=4e-2 * (kv_scale or 1.0), rtol=2e-2)
+    assert (out - ref).abs().mean() < 1e-3
+
+
+@pytest.mark.skipif(
+    gluon_prefill.pa_decode_gluon is None, reason="aiter Gluon paged attention"
+)
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_several_kv_heads_stay_on_triton_under_deterministic_inference(
+    monkeypatch, deterministic
+):
+    """The per-head kernels' split count and pair-or-decode choice follow the forward's
+    row count, so deterministic inference keeps several KV heads on Triton; one KV head
+    keeps its gate."""
+    monkeypatch.setattr(
+        gluon_prefill, "_is_deterministic_inference", lambda: deterministic
+    )
+
+    def gate(num_q_heads: int, num_kv_heads: int) -> bool:
+        q = torch.empty(4096, num_q_heads, 128, device="meta", dtype=torch.bfloat16)
+        kv = torch.empty(8192, num_kv_heads, 128, device="meta", dtype=FP8)
+        return gluon_prefill.can_use_gluon_prefill(
+            q, kv, kv, None, BLOCK, torch.tensor([8192]), None, 0.5, 0.5
+        )
+
+    assert gate(NUM_Q_HEADS, 1)
+    assert gate(TP2_Q_HEADS, TP2_KV_HEADS) == (not deterministic)
+
+
+@pytest.mark.skipif(
+    gluon_prefill.pa_decode_gluon is None, reason="aiter Gluon paged attention"
+)
+def test_per_kv_head_prefill_declines_q_past_32_bit_offsets_before_any_head(
+    monkeypatch,
+):
+    """A head slice of q spans its full row stride, so the pair kernel's 32-bit buffer
+    offsets bound that span, not the elements the slice holds; past it the prefill
+    raises for the caller's Triton fallback before any head gathers or launches."""
+
+    def head_slice(rows: int) -> torch.Tensor:
+        q = torch.empty(rows, TP2_Q_HEADS, 128, device="meta", dtype=torch.bfloat16)
+        return q[:, NUM_Q_HEADS:]
+
+    fits = gluon_prefill_pair_gfx950.view_fits_buffer_offsets
+    assert fits(head_slice(262_144))
+    past = head_slice(262_145)
+    assert past.numel() * past.element_size() < 2**31 - 2
+    assert not fits(past)
+
+    monkeypatch.setattr(gluon_prefill_pair_gfx950, "PAIR_MIN_TOKENS_FP8", 1)
+    monkeypatch.setattr(
+        gluon_prefill_pair_gfx950, "view_fits_buffer_offsets", lambda view: False
+    )
+    calls = []
+    for module, name in (
+        (gluon_prefill, "_gather_context_to_shuffle"),
+        (gluon_prefill_pair_gfx950, "pair_sparse_prefill_into"),
+    ):
+        monkeypatch.setattr(module, name, lambda *args, name=name: calls.append(name))
+    prefix, q_len = 4096, 2048
+    seq, b = _extend(prefix, q_len)
+    topk = _topk_per_kv_head(q_len, seq, b, TP2_KV_HEADS)
+    q = torch.randn(q_len, TP2_Q_HEADS, 128, device=DEVICE, dtype=torch.bfloat16)
+    k = (torch.randn(seq + 256, TP2_KV_HEADS, 128, device=DEVICE) * 2).to(FP8)
+    with pytest.raises(gluon_prefill.GluonPrefillUnavailableError):
+        gluon_prefill.gluon_sparse_prefill(
+            q, k, k, topk, b["r2t"], b["slot_ids"], b["cu"], b["seq_lens"],
+            b["prefix"], torch.tensor([seq]), BLOCK, k_scale=0.5, v_scale=0.5,
+        )  # fmt: skip
+    assert calls == []
+
+
+@pytest.mark.skipif(
+    gluon_prefill.pa_decode_gluon is None, reason="aiter Gluon paged attention"
+)
 def test_sparse_prefill_hands_fp8_kv_scales_to_gluon(monkeypatch):
     """The model's sparse prefill must run the fp8 pool its Gluon gate admits at the
     pool's k/v scales, not at unit scale."""
@@ -455,9 +590,17 @@ def test_pair_prefill_across_requests_matches_triton(monkeypatch):
 
 
 @pytest.mark.parametrize("kv_scale", [1.0, 0.5])
-def test_pair_prefill_fp8_out_equals_o_proj_quant(monkeypatch, kv_scale):
+@pytest.mark.parametrize(
+    "num_q_heads,num_kv_heads",
+    [(NUM_Q_HEADS, 1), (TP2_Q_HEADS, TP2_KV_HEADS), (TP1_Q_HEADS, TP1_KV_HEADS)],
+    ids=["1kv", "2kv", "4kv"],
+)
+def test_pair_prefill_fp8_out_equals_o_proj_quant(
+    monkeypatch, num_q_heads, num_kv_heads, kv_scale
+):
     """The pair kernel's FP8 O must be the bytes and column-major scales the o_proj's
-    separate per 1 x 128 quant writes for its bf16 O, which the block GEMM reads."""
+    separate per 1 x 128 quant writes for its bf16 O, which the block GEMM reads; with
+    several KV heads each head fills its own columns and scale rows."""
     import aiter
     from aiter import dtypes
 
@@ -470,10 +613,10 @@ def test_pair_prefill_fp8_out_equals_o_proj_quant(monkeypatch, kv_scale):
     monkeypatch.setattr(gluon_prefill_pair_gfx950, "PAIR_MIN_TOKENS_FP8", 1)
     prefix, q_len = 9000, 1501
     seq, b = _extend(prefix, q_len)
-    topk = _topk(q_len, seq, b)
-    q = torch.randn(q_len, NUM_Q_HEADS, 128, device=DEVICE, dtype=torch.bfloat16)
-    k = (torch.randn(seq + 256, 1, 128, device=DEVICE) * 2).to(FP8)
-    v = (torch.randn(seq + 256, 1, 128, device=DEVICE) * 2).to(FP8)
+    topk = _topk_per_kv_head(q_len, seq, b, num_kv_heads)
+    q = torch.randn(q_len, num_q_heads, 128, device=DEVICE, dtype=torch.bfloat16)
+    k = (torch.randn(seq + 256, num_kv_heads, 128, device=DEVICE) * 2).to(FP8)
+    v = (torch.randn(seq + 256, num_kv_heads, 128, device=DEVICE) * 2).to(FP8)
 
     def run(out_quant):
         return gluon_prefill.gluon_sparse_prefill(
@@ -489,6 +632,153 @@ def test_pair_prefill_fp8_out_equals_o_proj_quant(monkeypatch, kv_scale):
     ref_scale = view_aiter_fused_rms_transposed_fp8_scale(ref_scale)
     assert torch.equal(q8.view(torch.uint8), ref_q8.view(torch.uint8))
     assert torch.equal(scale, ref_scale) and scale.stride() == ref_scale.stride()
+
+
+def _paged_batch(reqs: list[tuple[int, int]]) -> dict:
+    """Requests (prefix, extend) on shuffled whole pages of one pool, page 0 unused."""
+    gen = torch.Generator().manual_seed(len(reqs))
+    seq = [p + e for p, e in reqs]
+    pages = [-(-s // BLOCK) for s in seq]
+    page_ids = (torch.randperm(sum(pages), generator=gen) + 1).split(pages)
+    r2t = torch.zeros(len(reqs), max(pages) * BLOCK, dtype=torch.int32)
+    for i, ids in enumerate(page_ids):
+        r2t[i, : seq[i]] = (ids[:, None] * BLOCK + torch.arange(BLOCK)).flatten()[
+            : seq[i]
+        ]
+    q_lens = [e for _, e in reqs]
+    return dict(
+        slots=torch.cat([r2t[i, :s] for i, s in enumerate(seq)]).to(DEVICE),
+        num_slots=(sum(pages) + 1) * BLOCK,
+        pos=torch.cat([torch.arange(p, p + e) for p, e in reqs]).to(DEVICE),
+        kwargs=dict(
+            req_to_token=r2t.to(DEVICE),
+            req_pool_indices=torch.arange(len(reqs), device=DEVICE),
+            cu_seqlens=torch.tensor(
+                [0, *torch.tensor(q_lens).cumsum(0).tolist()], dtype=torch.int32
+            ).to(DEVICE),
+            seq_lens=torch.tensor(seq, dtype=torch.int32, device=DEVICE),
+            prefix_lens=torch.tensor(
+                [p for p, _ in reqs], dtype=torch.int32, device=DEVICE
+            ),
+            seq_lens_cpu=torch.tensor(seq),
+            block_size_k=BLOCK,
+            q_lens_cpu=q_lens,
+        ),
+    )
+
+
+def _per_head_topk(pos: torch.Tensor, gen: torch.Generator) -> torch.Tensor:
+    """[TP1_KV_HEADS, rows, TOPK]: each query's own block plus random causal blocks, chosen
+    independently per KV head, ascending with a -1 tail."""
+    n_blocks = pos // BLOCK + 1
+    blocks = torch.arange(int(n_blocks.max()), device=DEVICE)
+    score = torch.rand(
+        TP1_KV_HEADS, pos.numel(), blocks.numel(), generator=gen, device=DEVICE
+    )
+    score = score.masked_fill(blocks >= n_blocks[:, None], float("-inf"))
+    score = score.masked_fill(blocks == (n_blocks - 1)[:, None], float("inf"))
+    val, idx = score.topk(min(TOPK, blocks.numel()), dim=-1)
+    idx = torch.where(val == float("-inf"), 1 << 30, idx).sort(-1).values
+    idx = torch.where(idx == 1 << 30, -1, idx).to(torch.int32)
+    return torch.nn.functional.pad(idx, (0, TOPK - idx.shape[-1]), value=-1)
+
+
+def _kv_caches(kind: str, num_slots: int, slots: torch.Tensor, k, v):
+    """The k/v bf16 rows [len(slots), heads, 128] stored at ``slots`` of an fp8 NHD pool
+    or of the NVFP4 page-row pool."""
+    heads = k.shape[1]
+    if kind == "fp8":
+        caches = []
+        for x in (k, v):
+            pool = torch.zeros(num_slots, heads, 128, device=DEVICE, dtype=FP8)
+            pool[slots.long()] = x.to(FP8)
+            caches.append(pool)
+        return caches
+    pool = MiniMaxM3Nvfp4MainKVPool(
+        size=num_slots, page_size=BLOCK, dtype=torch.bfloat16, head_num=heads,
+        head_dim=128, layer_num=1, device=DEVICE, enable_memory_saver=False,
+    )  # fmt: skip
+    unit = torch.ones(1, device=DEVICE)
+    pk, sk = nvfp4_kv_quantize(k.reshape(-1, 128), unit)
+    pv, sv = nvfp4_kv_quantize(v.reshape(-1, 128), unit)
+    pool.set_quantized_kv_buffer(0, slots, pk, pv, sk, sv)
+    return (
+        Nvfp4Cache(
+            pool.get_key_buffer(0), pool.get_k_scale_buffer(0).view(torch.uint8)
+        ),
+        Nvfp4Cache(
+            pool.get_value_buffer(0), pool.get_v_scale_buffer(0).view(torch.uint8)
+        ),
+    )
+
+
+@pytest.mark.skipif(
+    gluon_prefill.pa_decode_gluon is None, reason="aiter Gluon paged attention"
+)
+@pytest.mark.parametrize(
+    "kind,pair_min_tokens,out_quant",
+    [
+        ("fp8", 1 << 30, ""),
+        ("fp8", 1, ""),
+        # only the pair kernel hands the o_proj its fp8 O; NVFP4 heads return bf16
+        ("fp8", 1, "fp8"),
+        ("nvfp4", 1 << 30, ""),
+        ("nvfp4", 1, ""),
+    ],
+    ids=["fp8-decode", "fp8-pair", "fp8-pair-fp8out", "nvfp4-decode", "nvfp4-pair"],
+)
+def test_gluon_prefill_several_kv_heads_equal_one_head_runs(
+    monkeypatch, kind, pair_min_tokens, out_quant
+):
+    """A rank with several KV heads (TP below 4, or attention DP) must take Gluon, not
+    raise on NVFP4 or fall back to Triton on fp8, and each KV head's q heads must equal
+    a one-KV-head run on that head's own pool, bit for bit."""
+    for name in ("PAIR_MIN_TOKENS_FP8", "PAIR_MIN_TOKENS_BF16"):
+        monkeypatch.setattr(gluon_prefill_pair_gfx950, name, pair_min_tokens)
+    gen = torch.Generator(device=DEVICE).manual_seed(0)
+    b = _paged_batch([(300, 2100), (0, 200), (5000, 33)])
+    rows, group = b["pos"].numel(), NUM_Q_HEADS
+    k, v = (
+        torch.randn(b["slots"].numel(), TP1_KV_HEADS, 128, generator=gen, device=DEVICE)
+        .mul(2)
+        .bfloat16()
+        for _ in range(2)
+    )
+    q = torch.randn(
+        rows, TP1_KV_HEADS * group, 128, generator=gen, device=DEVICE
+    ).bfloat16()
+    topk = _per_head_topk(b["pos"], gen)
+    k_cache, v_cache = _kv_caches(kind, b["num_slots"], b["slots"], k, v)
+    assert gluon_prefill.can_use_gluon_prefill(
+        q, k_cache, v_cache, None, BLOCK, b["kwargs"]["seq_lens_cpu"]
+    )
+
+    def run(q, k_cache, v_cache, topk):
+        out = gluon_prefill.gluon_sparse_prefill(
+            q=q, k_cache=k_cache, v_cache=v_cache, topk_idx=topk,
+            out_quant=out_quant, **b["kwargs"],
+        )  # fmt: skip
+        # O may come back as the o_proj's (fp8 [rows, H * 128], scale [rows, H])
+        if isinstance(out, tuple):
+            return out[0].view(rows, -1, 128).view(torch.uint8), out[1]
+        return out.view(torch.int16), None
+
+    out, scale = run(q, k_cache, v_cache, topk)
+    for head in range(TP1_KV_HEADS):
+        q_heads = slice(head * group, (head + 1) * group)
+        k1, v1 = _kv_caches(
+            kind,
+            b["num_slots"],
+            b["slots"],
+            k[:, head : head + 1].contiguous(),
+            v[:, head : head + 1].contiguous(),
+        )
+        ref, ref_scale = run(
+            q[:, q_heads].contiguous(), k1, v1, topk[head : head + 1].contiguous()
+        )
+        assert torch.equal(out[:, q_heads], ref.view(out.dtype)), f"KV head {head}"
+        if scale is not None or ref_scale is not None:
+            assert torch.equal(scale[:, q_heads], ref_scale), f"KV head {head}"
 
 
 def test_gluon_prefill_meta_does_not_wait_for_queued_work():

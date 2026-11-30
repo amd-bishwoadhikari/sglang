@@ -3,8 +3,9 @@
 # https://github.com/alexsun07/sglang/blob/191624ff8a6d8e9fc31b9363d2138c16db66f124/python/sglang/srt/layers/attention/minimax_sparse_ops/atom_prefill.py
 """MiniMax-M3 sparse prefill using AITER's Gluon paged attention.
 
-The main KV pool remains NHD ``[max_slots, 1, head_dim]``. Each request's
-context is gathered into persistent SHUFFLE 5D scratch pages:
+The main KV pool remains NHD ``[max_slots, num_kv_heads, head_dim]`` or the packed NVFP4
+page rows; several KV heads per rank run one after another. Each request's context is
+gathered into persistent SHUFFLE 5D scratch pages:
 
 - key scratch:   [num_pages, 1, head_dim // x, GLUON_PAGE_SIZE, x]
 - value scratch: [num_pages, 1, GLUON_PAGE_SIZE // x, head_dim, x] (transposed)
@@ -27,6 +28,9 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
+from sglang.kernels.ops.attention.minimax_sparse.common.utils import (
+    _is_deterministic_inference,
+)
 from sglang.kernels.ops.attention.minimax_sparse.prefill.nvfp4_prefill import (
     gather_nvfp4_to_shuffle,
 )
@@ -430,25 +434,33 @@ def can_use_gluon_prefill(
     ):
         return False
     if isinstance(k_cache, Nvfp4Cache):
+        # several KV heads per rank run one at a time, as strided one-head views; NVFP4
+        # has no Triton path, so they take Gluon under deterministic inference too
         return (
             q.dim() == 3
             and q.shape[-1] == HEAD_DIM
             and q.dtype in (torch.bfloat16, torch.float16)
-            and k_cache.num_heads == 1
+            and v_cache.num_heads == k_cache.num_heads
+            and q.shape[1] % k_cache.num_heads == 0
             and _unit_or_none(q_scale)
             and _unit_or_none(k_scale)
             and _unit_or_none(v_scale)
         )
-    # The gather requires a contiguous, single-head NHD pool; an fp8 pool's
-    # per-tensor k/v scales pass through to the kernel.
+    # The gather reads one KV head of an NHD pool with a unit head_dim stride; an fp8
+    # pool's per-tensor k/v scales pass through to the kernel. Several KV heads per
+    # rank (TP1, TP2) run head by head, but stay on Triton under deterministic
+    # inference: the decode kernel's split count and the pair-or-decode choice follow
+    # the forward's row count, so a row's output would depend on its batch mates. One
+    # KV head per rank (TP4, TP8) has the same dependence; its gate is unchanged here.
     fp8_kv = k_cache.dtype == _FP8_KV_DTYPE and v_cache.dtype == k_cache.dtype
     return (
         q.dim() == 3
         and q.shape[-1] == HEAD_DIM
         and k_cache.dim() == 3
         and v_cache.dim() == 3
-        and k_cache.shape[1] == 1
-        and v_cache.shape[1] == 1
+        and v_cache.shape[1] == k_cache.shape[1]
+        and q.shape[1] % k_cache.shape[1] == 0
+        and (k_cache.shape[1] == 1 or not _is_deterministic_inference())
         and k_cache.shape[2] == HEAD_DIM
         and v_cache.shape[2] == HEAD_DIM
         and q.dtype in (torch.bfloat16, torch.float16)
@@ -601,6 +613,173 @@ def _gluon_sparse_prefill_group(
     return out
 
 
+def _num_kv_heads(cache: Union[torch.Tensor, Nvfp4Cache]) -> int:
+    return cache.num_heads if isinstance(cache, Nvfp4Cache) else cache.shape[1]
+
+
+def _kv_head(
+    cache: Union[torch.Tensor, Nvfp4Cache], head: int
+) -> Union[torch.Tensor, Nvfp4Cache]:
+    """KV head ``head`` as a one-head cache: a strided view, the NVFP4 payload and scales
+    at the head's offset inside each page row."""
+    if isinstance(cache, Nvfp4Cache):
+        return Nvfp4Cache(
+            payload=cache.payload[:, head : head + 1],
+            scales=cache.scales[:, head : head + 1],
+        )
+    return cache[:, head : head + 1]
+
+
+@torch.no_grad()
+def _gluon_sparse_prefill_per_kv_head(
+    q: torch.Tensor,
+    k_cache: Union[torch.Tensor, Nvfp4Cache],
+    v_cache: Union[torch.Tensor, Nvfp4Cache],
+    topk_idx: torch.Tensor,
+    req_to_token: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    prefix_lens: torch.Tensor,
+    seq_lens_cpu: torch.Tensor,
+    block_size_k: int,
+    sm_scale: Optional[float],
+    k_scale: Optional[float],
+    v_scale: Optional[float],
+    out_quant: str,
+    q_lens_cpu: Optional[list[int]],
+) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """``gluon_sparse_prefill`` over a pool with several KV heads (TP1, TP2).
+
+    KV heads select different top-k blocks, so each runs as its own single-KV-head
+    prefill over its GQA group of q heads, on a strided one-head view of the pool (of
+    the NVFP4 payload and scales). The groups are contiguous: KV head h serves q heads
+    [h * group, (h + 1) * group). With the pair kernel the forward metadata is built
+    once and each head reads its q slice and writes its slice of O (or of the fp8 O and
+    its scales, for ``out_quant``) in place. Otherwise, and always for NVFP4, each head
+    runs the single-head ``gluon_sparse_prefill`` and O is bf16; an NVFP4 head past the
+    scratch cap runs in request groups there.
+
+    Raises GluonPrefillUnavailableError, before any head runs, when the scratch cannot
+    hold the context or the pair kernel's 32-bit buffer offsets cannot reach all of q
+    (and so of a bf16 O).
+    """
+    if sm_scale is None:
+        sm_scale = q.shape[-1] ** -0.5
+
+    q = q.contiguous()
+    total_q, num_q_heads, head_dim = q.shape
+    num_kv_heads = _num_kv_heads(k_cache)
+    assert topk_idx.shape[:2] == (num_kv_heads, total_q), (
+        f"gluon prefill expects topk_idx [{num_kv_heads}, {total_q}, topk], "
+        f"got {tuple(topk_idx.shape)}"
+    )
+    batch = cu_seqlens.shape[0] - 1
+    assert seq_lens_cpu.numel() == batch and seq_lens.shape[0] == batch, (
+        f"gluon prefill batch mismatch: cu_seqlens batch {batch}, "
+        f"seq_lens {tuple(seq_lens.shape)}, seq_lens_cpu {seq_lens_cpu.numel()}"
+    )
+    group_size = num_q_heads // num_kv_heads
+    pair = (
+        None
+        if isinstance(k_cache, Nvfp4Cache)
+        else _pair_prefill_module(q[:, :group_size], k_cache)
+    )
+    if pair is None:
+        out = torch.empty_like(q)
+        for head in range(num_kv_heads):
+            q_heads = slice(head * group_size, (head + 1) * group_size)
+            out[:, q_heads] = gluon_sparse_prefill(
+                q=q[:, q_heads],
+                k_cache=_kv_head(k_cache, head),
+                v_cache=_kv_head(v_cache, head),
+                topk_idx=topk_idx[head : head + 1],
+                req_to_token=req_to_token,
+                req_pool_indices=req_pool_indices,
+                cu_seqlens=cu_seqlens,
+                seq_lens=seq_lens,
+                prefix_lens=prefix_lens,
+                seq_lens_cpu=seq_lens_cpu,
+                block_size_k=block_size_k,
+                sm_scale=sm_scale,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                q_lens_cpu=q_lens_cpu,
+            )
+        return out
+
+    # Each head's views keep the full-width row stride, so their span grows with all
+    # the q heads. q is read, and a bf16 O (q's layout) written, through buffer
+    # offsets. The fp8 O is stored through 64-bit pointers; what limits it is its i32
+    # index row * stride_q8_n, which reaches 2^31 at twice the rows q's span allows.
+    if not pair.view_fits_buffer_offsets(q[:, :group_size]):
+        raise GluonPrefillUnavailableError(
+            f"gluon prefill q of {total_q} rows x {num_q_heads} heads spans more than "
+            "the pair kernel's 32-bit buffer offsets reach"
+        )
+    req_id, abs_pos, page_start, page_req, page_pos, total_pages = (
+        _build_gluon_prefill_meta(
+            cu_seqlens, prefix_lens, seq_lens, seq_lens_cpu, total_q
+        )
+    )
+    if total_pages > _MAX_SCRATCH_PAGES:
+        raise GluonPrefillUnavailableError(
+            f"gluon prefill context span too large for scratch: {total_pages} pages "
+            f"> cap {_MAX_SCRATCH_PAGES}"
+        )
+    out_fp8 = out_quant == "fp8"
+    if out_fp8:
+        q8 = torch.empty(
+            total_q, num_q_heads * head_dim, dtype=torch.float8_e4m3fn, device=q.device
+        )
+        # per 1 x 128 scales column-major for the o_proj's block GEMM: [heads, rows]
+        scale = torch.empty(num_q_heads, total_q, dtype=torch.float32, device=q.device)
+        out = q  # the kernel reads only its dtype
+    else:
+        out = torch.empty_like(q)
+    k_scale = 1.0 if k_scale is None else float(k_scale)
+    v_scale = 1.0 if v_scale is None else float(v_scale)
+    for head in range(num_kv_heads):
+        q_heads = slice(head * group_size, (head + 1) * group_size)
+        # one scratch, reused head after head on the same stream
+        k_scratch, v_scratch = _gather_context_to_shuffle(
+            k_cache[:, head : head + 1],
+            v_cache[:, head : head + 1],
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
+            page_req,
+            page_pos,
+            total_pages,
+            q.dtype,
+        )
+        out_heads = out[:, q_heads]
+        if out_fp8:
+            q8_heads = q8[:, q_heads.start * head_dim : q_heads.stop * head_dim]
+            scale_heads = scale[q_heads]
+        else:
+            q8_heads = scale_heads = out_heads  # not written without out_fp8
+        pair.pair_sparse_prefill_into(
+            q[:, q_heads],
+            k_scratch,
+            v_scratch,
+            topk_idx[head],
+            req_id,
+            abs_pos,
+            page_start,
+            sm_scale,
+            k_scale,
+            v_scale,
+            out_heads,
+            q8_heads,
+            scale_heads,
+            out_fp8,
+        )
+    if out_fp8:
+        return q8, scale.t()
+    return out
+
+
 def gluon_sparse_prefill(
     q: torch.Tensor,
     k_cache: Union[torch.Tensor, Nvfp4Cache],
@@ -624,8 +803,28 @@ def gluon_sparse_prefill(
     Raises GluonPrefillUnavailableError when the scratch cannot hold the context; an
     NVFP4 cache past the cap runs consecutive request groups of ``q_lens_cpu`` query rows
     instead, raising only for one oversized request. ``out_quant`` may return O
-    quantized for the o_proj, from a single group only.
+    quantized for the o_proj, from a single group only. A pool with several KV heads
+    runs head by head (``_gluon_sparse_prefill_per_kv_head``).
     """
+    if _num_kv_heads(k_cache) > 1:
+        return _gluon_sparse_prefill_per_kv_head(
+            q=q,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            topk_idx=topk_idx,
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            cu_seqlens=cu_seqlens,
+            seq_lens=seq_lens,
+            prefix_lens=prefix_lens,
+            seq_lens_cpu=seq_lens_cpu,
+            block_size_k=block_size_k,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            out_quant=out_quant,
+            q_lens_cpu=q_lens_cpu,
+        )
     run_group = functools.partial(
         _gluon_sparse_prefill_group,
         k_cache=k_cache,
