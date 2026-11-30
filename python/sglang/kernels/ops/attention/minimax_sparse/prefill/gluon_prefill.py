@@ -473,7 +473,7 @@ def can_use_gluon_prefill(
 
 
 def _pair_prefill_module(
-    q: torch.Tensor, k_cache: Union[torch.Tensor, Nvfp4Cache]
+    q: torch.Tensor, k_cache: Union[torch.Tensor, Nvfp4Cache], topk: int
 ) -> Optional[ModuleType]:
     """The two-queries-per-program kernel module when it serves this forward, else None."""
     if gluon_prefill_pair_gfx950 is None:
@@ -481,7 +481,7 @@ def _pair_prefill_module(
     fp8_pool = not isinstance(k_cache, Nvfp4Cache) and k_cache.dtype == _FP8_KV_DTYPE
     return (
         gluon_prefill_pair_gfx950
-        if gluon_prefill_pair_gfx950.can_use_pair_prefill(q, fp8_pool)
+        if gluon_prefill_pair_gfx950.can_use_pair_prefill(q, fp8_pool, topk)
         else None
     )
 
@@ -544,7 +544,7 @@ def _gluon_sparse_prefill_group(
         value_scale = _kv_scale_tensor(v_scale, q.device)
 
     # The pair kernel reads bf16 scratch; the decode kernel widens an fp8 one per tile.
-    pair = _pair_prefill_module(q, k_cache)
+    pair = _pair_prefill_module(q, k_cache, topk_idx.shape[-1])
     scratch_dtype = q.dtype if pair is not None or nvfp4 else k_cache.dtype
     # Gather the current layer's prefix and current chunk into SHUFFLE 5D views.
     k_cache, v_cache = _gather_context_to_shuffle(
@@ -683,7 +683,7 @@ def _gluon_sparse_prefill_per_kv_head(
     pair = (
         None
         if isinstance(k_cache, Nvfp4Cache)
-        else _pair_prefill_module(q[:, :group_size], k_cache)
+        else _pair_prefill_module(q[:, :group_size], k_cache, topk_idx.shape[-1])
     )
     if pair is None:
         out = torch.empty_like(q)

@@ -15,6 +15,7 @@ contiguous tokens per dim for V, so no LDS transpose is needed.
 
 import torch
 import triton
+import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.amd.cdna4 import buffer_load, buffer_store, mfma
@@ -28,6 +29,11 @@ PAIR_MIN_TOKENS_FP8 = 4096
 PAIR_MIN_TOKENS_BF16 = 2048
 # Programs are dispatched round-robin over MI350X's 8 XCDs.
 _XCDS = 8
+# Consecutive pairs one XCD runs together when the pairs are dealt round-robin.
+_CHUNK = 16
+# _pair_union holds both queries' padded candidate lists, 2 * max(16, next_pow2(topk))
+# entries, one per lane of the program's single 64-lane wave.
+_MAX_TOPK = 32
 
 
 @gluon.jit
@@ -54,84 +60,167 @@ def _pair_union(
     total_q,
     topk,
     stride_t_n,
+    self0,
+    self1,
+    q1_ok,
     TOPK_P: gl.constexpr,
     pair_layout: gl.constexpr,
+    lane_layout: gl.constexpr,
+    NL: gl.constexpr,
 ):
-    """The pair's candidate pages ``key_j`` and their ascending union ``union_j[:n_blocks]``.
+    """Per candidate entry of the pair, in a one-lane-per-entry layout:
+    key * 32 | 16 | active0 | active1 << 1 | own0 << 2 | own1 << 3, or int32 max.
 
-    Query 0's candidates are the first TOPK_P entries of ``key_j``.
+    Only the first entry of a key is live; repeats and entries neither query attends hold
+    int32 max. The live values are distinct and ordered by key, so walking them in
+    ascending order visits each block of the union once, in key order.
     """
     NC: gl.constexpr = 2 * TOPK_P
-    ci = gl.arange(0, NC, layout=gl.SliceLayout(1, pair_layout))
+    gl.static_assert(NC <= NL, "both queries' candidates must fit one entry per lane")
     cj = gl.arange(0, NC, layout=gl.SliceLayout(0, pair_layout))
-    key_i = _pair_keys(
-        topk_ptr, req_id_ptr, page_start_ptr, q0, ci, total_q, topk, stride_t_n, TOPK_P
-    )
     key_j = _pair_keys(
         topk_ptr, req_id_ptr, page_start_ptr, q0, cj, total_q, topk, stride_t_n, TOPK_P
     )
-    # Drop repeats, then rank-sort.
-    same = key_j[None, :] == key_i[:, None]
-    uniq_i = gl.where(
-        gl.sum((same & (cj[None, :] < ci[:, None])).to(gl.int32), axis=1) == 0,
-        key_i,
+    ci = gl.arange(0, NC, layout=gl.SliceLayout(1, pair_layout))
+    key_i = gl.convert_layout(key_j, gl.SliceLayout(1, pair_layout))
+    # Whether each entry's key is among query 0's / query 1's candidates (one NC x NC pass).
+    same = (key_i[:, None] == key_j[None, :]).to(gl.int32)
+    in0 = gl.max(gl.where((ci < TOPK_P)[:, None], same, 0), axis=0) != 0
+    in1 = gl.max(gl.where((ci >= TOPK_P)[:, None], same, 0), axis=0) != 0
+    # Only the first copy of a key stays, so the live entries are distinct.
+    first = gl.max(gl.where(ci[:, None] < cj[None, :], same, 0), axis=0) == 0
+    act0 = in0 & (key_j <= self0)
+    act1 = in1 & (key_j <= self1) & q1_ok
+    info_j = gl.where(
+        (key_j != 0x7FFFFFFF) & (act0 | act1) & first,
+        key_j * 32
+        + 16
+        + act0.to(gl.int32)
+        + act1.to(gl.int32) * 2
+        + (key_j == self0).to(gl.int32) * 4
+        + (key_j == self1).to(gl.int32) * 8,
         0x7FFFFFFF,
     )
-    uniq_j = gl.where(
-        gl.sum((same & (ci[:, None] < cj[None, :])).to(gl.int32), axis=0) == 0,
-        key_j,
-        0x7FFFFFFF,
-    )
-    # Distinct keys have distinct ranks; repeats and empty entries rank past them.
-    rank_i = gl.sum((uniq_j[None, :] < uniq_i[:, None]).to(gl.int32), axis=1)
-    union_j = gl.sum(
-        gl.where(
-            (rank_i[:, None] == cj[None, :]) & (uniq_i != 0x7FFFFFFF)[:, None],
-            uniq_i[:, None],
-            0,
-        ),
-        axis=0,
-    )
-    n_blocks = gl.sum((uniq_i != 0x7FFFFFFF).to(gl.int32), axis=0)
-    return key_j, cj, union_j, n_blocks
+    # Pad to one entry per lane: a full-wave reduction ends in a readlane, so the keys and
+    # flags read back from it are scalars and every branch is uniform.
+    pad_rows: gl.constexpr = NL // NC
+    rr = gl.arange(0, pad_rows, layout=gl.SliceLayout(1, pair_layout))
+    info2 = gl.where(rr[:, None] == 0, info_j[None, :], 0x7FFFFFFF)
+    return gl.convert_layout(gl.reshape(info2, [NL]), lane_layout)
 
 
 @gluon.jit
-def _query_step(
-    q,
-    k,
-    v,
-    m_i,
-    l_i,
-    acc,
-    is_self,
-    tail,
-    first,
-    t_cols,
-    qk_scale,
-    mfma_layout: gl.constexpr,
-    dot_a: gl.constexpr,
-    H: gl.constexpr,
-    SUB: gl.constexpr,
-):
-    """One query's online-softmax update over the SUB-token tile at token ``first`` of a block.
+def _qk(q, k, mfma_layout: gl.constexpr, H: gl.constexpr, SUB: gl.constexpr):
+    return mfma(q, k, gl.zeros([H, SUB], gl.float32, mfma_layout))
 
-    Only the query's own block masks tokens past it.
-    """
-    s = mfma(q, k, gl.zeros([H, SUB], gl.float32, mfma_layout))
-    if is_self:
-        s = gl.where(((first + t_cols) < tail)[None, :], s * qk_scale, float("-inf"))
-        # The running max starts finite, so fully masked rows keep p = 0 and alpha = 1.
-        m_new = gl.maximum(m_i, gl.max(s, axis=1))
-        p = gl.exp2(s - m_new[:, None])
-    else:
-        m_new = gl.maximum(m_i, gl.max(s, axis=1) * qk_scale)
-        p = gl.exp2(gl.fma(s, qk_scale, -m_new[:, None]))
+
+@gluon.jit
+def _fmax(a, b):
+    # llvm.maximum: no NaN-quieting canonicalise of each operand (inputs are never NaN).
+    return gl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
+
+
+@gluon.jit
+def _tok(c):
+    # Score column c = tile * 16 + group * 4 + i holds token group * 8 + tile * 4 + i.
+    return ((c % 16) // 4) * 8 + (c // 16) * 4 + c % 4
+
+
+@gluon.jit
+def _p_to_dot_a(p, dot_a: gl.constexpr):
+    # Reindex the columns by token (see _tok): a pure relabelling of the same registers.
+    H: gl.constexpr = p.shape[0]
+    p4 = gl.reshape(p, [H, 2, 4, 4])
+    p4 = gl.permute(p4, [0, 2, 1, 3])
+    return gl.convert_layout(gl.reshape(p4, [H, 32]), dot_a)
+
+
+@gluon.jit
+def _lane_sum(p):
+    # Per lane group partial row sums [H, 4] (in-thread adds only); the cross-lane sum is
+    # taken once, after the loop.
+    H: gl.constexpr = p.shape[0]
+    return gl.sum(gl.sum(gl.reshape(p, [H, 2, 4, 4]), axis=3), axis=1)
+
+
+@gluon.jit
+def _lane_max(s):
+    # Per lane group partial row maxima [H, 4] (in-thread only), in _lane_sum's layout.
+    H: gl.constexpr = s.shape[0]
+    return gl.reduce(gl.reduce(gl.reshape(s, [H, 2, 4, 4]), 3, _fmax), 1, _fmax)
+
+
+@gluon.jit
+def _joint_row_max(s_a, s_b):
+    """Both queries' row maxima, in _lane_sum's [H, 4] layout (each lane group holds the
+    full row max). One cross-lane chain serves both: a permlane32 swap puts a's and b's
+    halves side by side, so the permlane16 step reduces both at once (7 VALU vs 12)."""
+    return gl.inline_asm_elementwise(
+        "s_nop 1\n"
+        "v_permlane32_swap_b32 $0, $1\n"
+        "v_max_f32 $0, $0, $1\n"
+        "v_mov_b32 $1, $0\n"
+        "s_nop 1\n"
+        "v_permlane16_swap_b32 $0, $1\n"
+        "v_max_f32 $0, $0, $1\n"
+        "v_mov_b32 $1, $0\n"
+        "s_nop 1\n"
+        "v_permlane32_swap_b32 $0, $1",
+        "=v,=v,0,1",
+        [_lane_max(s_a), _lane_max(s_b)],
+        dtype=(gl.float32, gl.float32),
+        is_pure=True,
+        pack=1,
+    )
+
+
+@gluon.jit
+def _softmax_m4(s, mx, m_i, l_i, acc, c2, dot_a: gl.constexpr):
+    """One query's online-softmax update over the raw scores ``s`` of a SUB-token tile,
+    scaled by ``c2``, given their row max ``mx``; returns P in the dot_a layout. m is
+    kept per lane group in _lane_sum's [H, 4] layout (no cross-lane work). Masked
+    scores are -inf: the running max starts finite, so a fully masked row keeps p = 0
+    and alpha = 1."""
+    H: gl.constexpr = s.shape[0]
+    D: gl.constexpr = acc.shape[1]
+    m_new = _fmax(m_i, mx * c2)
+    s4 = gl.reshape(s, [H, 2, 4, 4])
+    m_s = gl.convert_layout(m_new, gl.SliceLayout(1, gl.SliceLayout(3, s4.type.layout)))
+    p4 = gl.exp2(gl.fma(s4, c2, -m_s[:, None, :, None]))
     alpha = gl.exp2(m_i - m_new)
-    l_i = l_i * alpha + gl.sum(p, axis=1)
+    l_i = l_i * alpha + gl.sum(gl.sum(p4, axis=3), axis=1)
+    acc4 = gl.reshape(acc, [H, D // 16, 4, 4])
+    alpha4 = gl.convert_layout(
+        alpha, gl.SliceLayout(1, gl.SliceLayout(3, acc4.type.layout))
+    )
+    acc = gl.convert_layout(
+        gl.reshape(acc4 * alpha4[:, None, :, None], [H, D]), acc.type.layout
+    )
+    p4 = gl.permute(p4.to(gl.bfloat16), [0, 2, 1, 3])
+    return m_new, l_i, acc, gl.convert_layout(gl.reshape(p4, [H, 32]), dot_a)
+
+
+@gluon.jit
+def _softmax2_c2(s0, s1, m_i, l_i, acc, c2, dot_a: gl.constexpr):
+    """One query's online-softmax update over the 64 tokens of two SUB-token tiles of raw
+    scores, scaled by ``c2``: one max, one alpha and one rescale of acc for both; returns
+    both P tiles in the dot_a layout. Masked scores are -inf: the running max starts
+    finite, so a fully masked row keeps p = 0 and alpha = 1."""
+    m_new = _fmax(m_i, gl.reduce(_fmax(s0, s1), 1, _fmax) * c2)
+    p0 = gl.exp2(gl.fma(s0, c2, -m_new[:, None]))
+    p1 = gl.exp2(gl.fma(s1, c2, -m_new[:, None]))
+    alpha = gl.exp2(m_i - m_new)
+    l_i = l_i * gl.convert_layout(alpha, gl.SliceLayout(1, l_i.type.layout))[
+        :, None
+    ] + (_lane_sum(p0) + _lane_sum(p1))
     acc = acc * alpha[:, None]
-    acc = mfma(gl.convert_layout(p.to(gl.bfloat16), dot_a), v, acc)
-    return m_new, l_i, acc
+    return (
+        m_new,
+        l_i,
+        acc,
+        _p_to_dot_a(p0.to(gl.bfloat16), dot_a),
+        _p_to_dot_a(p1.to(gl.bfloat16), dot_a),
+    )
 
 
 @gluon.jit
@@ -155,6 +244,7 @@ def _store_query_out(
     The FP8 bytes and scales are those the o_proj's separate quant of that bf16 O writes
     (see ``store_fp8_out``).
     """
+    l_i = gl.convert_layout(gl.sum(l_i, axis=1), gl.SliceLayout(1, acc.type.layout))
     out = (acc * (v_scale / gl.where(l_i > 0, l_i, 1.0))[:, None]).to(
         o_ptr.dtype.element_ty
     )
@@ -170,7 +260,9 @@ def _store_query_out(
         buffer_store(out, ptr=o_ptr, offsets=o_off + row * stride_o_n)
 
 
-@gluon.jit
+# xcd_ranges stays a runtime flag; STEP64, which the launch sets with it, selects the
+# compiled variant.
+@gluon.jit(do_not_specialize=["xcd_ranges"])
 def _sparse_prefill_pair_kernel(
     q_ptr,  # [total_q, H, D] bf16
     k_scr_ptr,  # bf16 SHUFFLE K pages
@@ -193,22 +285,37 @@ def _sparse_prefill_pair_kernel(
     stride_o_h,
     stride_q8_n,
     stride_s_h,
+    xcd_ranges,  # 1: a contiguous range of pairs per XCD, 0: CHUNK-pair runs round-robin
     H: gl.constexpr,
     D: gl.constexpr,
     TOPK_P: gl.constexpr,
     X: gl.constexpr,  # scratch elements per 16 bytes
     XCDS: gl.constexpr,
+    CHUNK: gl.constexpr,
     OUT_QUANT: gl.constexpr,
+    STEP64: gl.constexpr,  # 64-token softmax step (the one-wave round-robin launch)
     num_warps: gl.constexpr,
 ):
     SUB: gl.constexpr = 32
     PAGE: gl.constexpr = 64
     PAGE_ELEMS: gl.constexpr = PAGE * D
     BLOCK_TOKENS: gl.constexpr = 128
-    # Each XCD runs a contiguous range of pairs, so the blocks neighbouring queries share
-    # stay in its L2.
+    # Pairs run last-first: a request's later queries see more blocks, so the longest pairs
+    # start first and the short ones fill the tail.
     pid = gl.program_id(0)
-    q0 = ((pid % XCDS) * gl.cdiv(gl.num_programs(0), XCDS) + pid // XCDS) * 2
+    if xcd_ranges != 0:
+        # Each XCD runs a contiguous range of pairs, so the blocks neighbouring queries
+        # share stay in its L2 (balanced when every XCD holds about a whole request).
+        per_xcd = gl.cdiv(gl.num_programs(0), XCDS)
+        q0 = ((pid % XCDS) * per_xcd + (per_xcd - 1 - pid // XCDS)) * 2
+    else:
+        # Fewer requests than XCDs: ranges would cut the requests' ramps into pieces of
+        # unequal work, so deal CHUNK-pair runs round-robin over the XCDs instead.
+        j = pid // XCDS
+        idx = ((j // CHUNK) * XCDS + pid % XCDS) * CHUNK + j % CHUNK
+        q0 = (gl.cdiv(total_q, 2) - 1 - idx) * 2
+        if q0 < 0:
+            return
     if q0 >= total_q:
         return
 
@@ -229,18 +336,7 @@ def _sparse_prefill_pair_kernel(
     pair_layout: gl.constexpr = gl.BlockedLayout(
         [1, 1], [2, 32], [num_warps, 1], [1, 0]
     )
-    key_j, cj, union_j, n_blocks = _pair_union(
-        topk_ptr,
-        req_id_ptr,
-        page_start_ptr,
-        q0,
-        total_q,
-        topk,
-        stride_t_n,
-        TOPK_P,
-        pair_layout,
-    )
-
+    # The scalar loads and Q go out first, so their latency overlaps the union math.
     q1 = gl.minimum(q0 + 1, total_q - 1)
     q1_ok = q0 + 1 < total_q
     pos0 = gl.load(abs_pos_ptr + q0)
@@ -249,73 +345,194 @@ def _sparse_prefill_pair_kernel(
     req1 = gl.load(req_id_ptr + q1)
     self0 = gl.load(page_start_ptr + req0) + 2 * (pos0 // BLOCK_TOKENS)
     self1 = gl.load(page_start_ptr + req1) + 2 * (pos1 // BLOCK_TOKENS)
-    t_cols = gl.arange(0, SUB, layout=col_layout)
 
     qh = gl.arange(0, H, layout=gl.SliceLayout(1, dot_a))
     qd = gl.arange(0, D, layout=gl.SliceLayout(0, dot_a))
     q_off = (qh * stride_q_h)[:, None] + qd[None, :]
     q_a = buffer_load(ptr=q_ptr, offsets=q_off + q0 * stride_q_n)
     q_b = buffer_load(ptr=q_ptr, offsets=q_off + q1 * stride_q_n)
+
+    NL: gl.constexpr = 64 * num_warps
+    lane_layout: gl.constexpr = gl.BlockedLayout([1], [64], [num_warps], [0])
+    info_l = _pair_union(
+        topk_ptr,
+        req_id_ptr,
+        page_start_ptr,
+        q0,
+        total_q,
+        topk,
+        stride_t_n,
+        self0,
+        self1,
+        q1_ok,
+        TOPK_P,
+        pair_layout,
+        lane_layout,
+        NL,
+    )
+    # Score column c holds token _tok(c) (K is loaded in that order), so that the
+    # 16x16 MFMA result registers of P are already the PV dot_a operand registers.
+    t_cols = _tok(gl.arange(0, SUB, layout=col_layout))
     kd = gl.arange(0, D, layout=gl.SliceLayout(1, dot_b))
-    kt = gl.arange(0, SUB, layout=gl.SliceLayout(0, dot_b))
+    kt = _tok(gl.arange(0, SUB, layout=gl.SliceLayout(0, dot_b)))
     k_off = (kd // X)[:, None] * (PAGE * X) + kt[None, :] * X + (kd % X)[:, None]
     vt = gl.arange(0, SUB, layout=gl.SliceLayout(1, dot_b))
     vd = gl.arange(0, D, layout=gl.SliceLayout(0, dot_b))
     v_off = (vt // X)[:, None] * (X * D) + vd[None, :] * X + (vt % X)[:, None]
 
     m_a = gl.full([H], -1e30, gl.float32, row_layout)
-    l_a = gl.zeros([H], gl.float32, row_layout)
+    l_a = _lane_sum(gl.zeros([H, SUB], gl.float32, mfma_layout))
     acc_a = gl.zeros([H, D], gl.float32, mfma_layout)
     m_b = gl.full([H], -1e30, gl.float32, row_layout)
-    l_b = gl.zeros([H], gl.float32, row_layout)
+    l_b = _lane_sum(gl.zeros([H, SUB], gl.float32, mfma_layout))
     acc_b = gl.zeros([H, D], gl.float32, mfma_layout)
-    for it in range(n_blocks):
-        key = gl.sum(gl.where(cj == it, union_j, 0), axis=0)
-        hit0 = gl.sum(((key_j == key) & (cj < TOPK_P)).to(gl.int32), axis=0) > 0
-        hit1 = gl.sum(((key_j == key) & (cj >= TOPK_P)).to(gl.int32), axis=0) > 0
-        # A selected block past the query's own block holds only future tokens.
-        active0 = hit0 & (key <= self0)
-        active1 = hit1 & (key <= self1) & q1_ok
-        for sub in gl.static_range(BLOCK_TOKENS // SUB):
-            base = (key + sub // 2) * PAGE_ELEMS
-            k = buffer_load(ptr=k_scr_ptr, offsets=k_off + base + (sub % 2) * SUB * X)
-            v = buffer_load(ptr=v_scr_ptr, offsets=v_off + base + (sub % 2) * SUB * D)
-            if active0:
-                m_a, l_a, acc_a = _query_step(
-                    q_a,
-                    k,
-                    v,
-                    m_a,
-                    l_a,
-                    acc_a,
-                    key == self0,
-                    pos0 % BLOCK_TOKENS + 1,
-                    sub * SUB,
-                    t_cols,
-                    qk_scale,
-                    mfma_layout,
-                    dot_a,
-                    H,
-                    SUB,
+    m4_a = _lane_max(gl.full([H, SUB], -1e30, gl.float32, mfma_layout))
+    m4_b = m4_a
+    n_iter = gl.sum((info_l != 0x7FFFFFFF).to(gl.int32), axis=0)
+    tail0 = pos0 % BLOCK_TOKENS + 1
+    tail1 = pos1 % BLOCK_TOKENS + 1
+    # Each step takes the next larger entry (a full-wave min, so a wave-uniform scalar).
+    # K is prefetched one sub-tile ahead (V of the current sub-tile is issued first, so the
+    # PV wait does not cover the prefetch). Past the last block the key reads as 0: page 0.
+    info = gl.min(info_l, axis=0)
+    if STEP64:
+        k_page = gl.where(info != 0x7FFFFFFF, info >> 5, 0) * PAGE_ELEMS
+        k = buffer_load(ptr=k_scr_ptr + k_page, offsets=k_off)
+        k1 = buffer_load(ptr=k_scr_ptr + (k_page + SUB * X), offsets=k_off)
+        for it in range(n_iter):
+            key = info >> 5
+            active0 = (info & 1) != 0
+            active1 = (info & 2) != 0
+            own0 = (info & 4) != 0
+            own1 = (info & 8) != 0
+            info = gl.min(gl.where(info_l > info, info_l, 0x7FFFFFFF), axis=0)
+            for half in gl.static_range(BLOCK_TOKENS // PAGE):
+                # One 64-token page per step: two SUB-token tiles (K in k, k1) share one
+                # online-softmax update (one max, alpha and acc rescale per query). Both V tiles
+                # and both K tiles of the next page are issued at the step start: one wave per
+                # SIMD has the registers (VGPRs + AGPRs) to hold them all.
+                base = (key + half) * PAGE_ELEMS
+                if half + 1 < BLOCK_TOKENS // PAGE:
+                    k_next_base = (key + half + 1) * PAGE_ELEMS
+                else:
+                    k_next_base = (
+                        gl.where(info != 0x7FFFFFFF, info >> 5, 0) * PAGE_ELEMS
+                    )
+                # A page of the own block wholly past the query is fully masked: skip it.
+                run0 = active0 & ((not own0) | (half * PAGE < tail0))
+                run1 = active1 & ((not own1) | (half * PAGE < tail1))
+                if run0 | run1:
+                    v0 = buffer_load(ptr=v_scr_ptr + base, offsets=v_off)
+                    v1 = buffer_load(ptr=v_scr_ptr + (base + SUB * D), offsets=v_off)
+                    k_next = buffer_load(ptr=k_scr_ptr + k_next_base, offsets=k_off)
+                    k1_next = buffer_load(
+                        ptr=k_scr_ptr + (k_next_base + SUB * X), offsets=k_off
+                    )
+                    msk0 = own0 & (half * PAGE + PAGE > tail0)
+                    msk1 = own1 & (half * PAGE + PAGE > tail1)
+                    s0_a = _qk(q_a, k, mfma_layout, H, SUB)
+                    s1_a = _qk(q_a, k1, mfma_layout, H, SUB)
+                    if not (run0 & (not msk0)):
+                        lim0 = gl.where(
+                            run0, gl.where(key == self0, tail0 - half * PAGE, PAGE), 0
+                        )
+                        s0_a = gl.where((t_cols < lim0)[None, :], s0_a, float("-inf"))
+                        s1_a = gl.where(
+                            (t_cols < lim0 - SUB)[None, :], s1_a, float("-inf")
+                        )
+                    s0_b = _qk(q_b, k, mfma_layout, H, SUB)
+                    s1_b = _qk(q_b, k1, mfma_layout, H, SUB)
+                    m_a, l_a, acc_a, p0_a, p1_a = _softmax2_c2(
+                        s0_a, s1_a, m_a, l_a, acc_a, qk_scale, dot_a
+                    )
+                    acc_a = mfma(p0_a, v0, acc_a)
+                    if not (run1 & (not msk1)):
+                        lim1 = gl.where(
+                            run1, gl.where(key == self1, tail1 - half * PAGE, PAGE), 0
+                        )
+                        s0_b = gl.where((t_cols < lim1)[None, :], s0_b, float("-inf"))
+                        s1_b = gl.where(
+                            (t_cols < lim1 - SUB)[None, :], s1_b, float("-inf")
+                        )
+                    m_b, l_b, acc_b, p0_b, p1_b = _softmax2_c2(
+                        s0_b, s1_b, m_b, l_b, acc_b, qk_scale, dot_a
+                    )
+                    acc_b = mfma(p0_b, v0, acc_b)
+                    acc_a = mfma(p1_a, v1, acc_a)
+                    acc_b = mfma(p1_b, v1, acc_b)
+                else:
+                    k_next = buffer_load(ptr=k_scr_ptr + k_next_base, offsets=k_off)
+                    k1_next = buffer_load(
+                        ptr=k_scr_ptr + (k_next_base + SUB * X), offsets=k_off
+                    )
+                k = k_next
+                k1 = k1_next
+    else:
+        k = buffer_load(
+            ptr=k_scr_ptr + gl.where(info != 0x7FFFFFFF, info >> 5, 0) * PAGE_ELEMS,
+            offsets=k_off,
+        )
+        for it in range(n_iter):
+            key = info >> 5
+            active0 = (info & 1) != 0
+            active1 = (info & 2) != 0
+            own0 = (info & 4) != 0
+            own1 = (info & 8) != 0
+            info = gl.min(gl.where(info_l > info, info_l, 0x7FFFFFFF), axis=0)
+            for sub in gl.static_range(BLOCK_TOKENS // SUB):
+                base = (key + sub // 2) * PAGE_ELEMS
+                # The page base is wave-uniform: it goes into the buffer address, not the offsets.
+                v = buffer_load(
+                    ptr=v_scr_ptr + (base + (sub % 2) * SUB * D), offsets=v_off
                 )
-            if active1:
-                m_b, l_b, acc_b = _query_step(
-                    q_b,
-                    k,
-                    v,
-                    m_b,
-                    l_b,
-                    acc_b,
-                    key == self1,
-                    pos1 % BLOCK_TOKENS + 1,
-                    sub * SUB,
-                    t_cols,
-                    qk_scale,
-                    mfma_layout,
-                    dot_a,
-                    H,
-                    SUB,
-                )
+                if sub + 1 < BLOCK_TOKENS // SUB:
+                    k_next = buffer_load(
+                        ptr=k_scr_ptr
+                        + (
+                            (key + (sub + 1) // 2) * PAGE_ELEMS
+                            + ((sub + 1) % 2) * SUB * X
+                        ),
+                        offsets=k_off,
+                    )
+                else:
+                    k_next = buffer_load(
+                        ptr=k_scr_ptr
+                        + gl.where(info != 0x7FFFFFFF, info >> 5, 0) * PAGE_ELEMS,
+                        offsets=k_off,
+                    )
+                # A sub-tile of the own block wholly past the query is fully masked: skip it; only
+                # the one holding the query masks. Its limit reads key == self (the same as own)
+                # so it stays in the loop and its compare masks are not hoisted into spilled SGPRs.
+                run0 = active0 & ((not own0) | (sub * SUB < tail0))
+                run1 = active1 & ((not own1) | (sub * SUB < tail1))
+                if run0 | run1:
+                    # Both queries in one body; the rare masking branches (a query idle here,
+                    # or the own-block sub-tile holding the query) set masked columns to -inf.
+                    # One cross-lane chain reduces both queries' row maxima.
+                    msk0 = own0 & (sub * SUB + SUB > tail0)
+                    msk1 = own1 & (sub * SUB + SUB > tail1)
+                    s_a = _qk(q_a, k, mfma_layout, H, SUB)
+                    if not (run0 & (not msk0)):
+                        lim0 = gl.where(
+                            run0, gl.where(key == self0, tail0 - sub * SUB, SUB), 0
+                        )
+                        s_a = gl.where((t_cols < lim0)[None, :], s_a, float("-inf"))
+                    s_b = _qk(q_b, k, mfma_layout, H, SUB)
+                    if not (run1 & (not msk1)):
+                        lim1 = gl.where(
+                            run1, gl.where(key == self1, tail1 - sub * SUB, SUB), 0
+                        )
+                        s_b = gl.where((t_cols < lim1)[None, :], s_b, float("-inf"))
+                    mx_a, mx_b = _joint_row_max(s_a, s_b)
+                    m4_a, l_a, acc_a, p_a = _softmax_m4(
+                        s_a, mx_a, m4_a, l_a, acc_a, qk_scale, dot_a
+                    )
+                    acc_a = mfma(p_a, v, acc_a)
+                    m4_b, l_b, acc_b, p_b = _softmax_m4(
+                        s_b, mx_b, m4_b, l_b, acc_b, qk_scale, dot_a
+                    )
+                    acc_b = mfma(p_b, v, acc_b)
+                k = k_next
 
     oh = gl.arange(0, H, layout=row_layout)
     od = gl.arange(0, D, layout=col_layout)
@@ -355,13 +572,14 @@ def _sparse_prefill_pair_kernel(
         )
 
 
-def can_use_pair_prefill(q: torch.Tensor, fp8_pool: bool) -> bool:
+def can_use_pair_prefill(q: torch.Tensor, fp8_pool: bool, topk: int) -> bool:
     min_tokens = PAIR_MIN_TOKENS_FP8 if fp8_pool else PAIR_MIN_TOKENS_BF16
     return (
         q.shape[0] >= min_tokens
         and q.shape[1] == 16
         and q.shape[2] == 128
         and q.dtype == torch.bfloat16
+        and topk <= _MAX_TOPK
     )
 
 
@@ -464,7 +682,12 @@ def pair_sparse_prefill_into(
     total_q, num_heads, head_dim = q.shape
     topk = topk_rows.shape[1]
     num_pairs = triton.cdiv(total_q, 2)
-    _sparse_prefill_pair_kernel[(triton.cdiv(num_pairs, _XCDS) * _XCDS,)](
+    # Measured on MI350X: XCD ranges are faster with at least one request per XCD, the
+    # round-robin chunks with fewer.
+    xcd_ranges = page_start.shape[0] >= _XCDS
+    grid_unit = _XCDS if xcd_ranges else _CHUNK * _XCDS
+    grid = (triton.cdiv(num_pairs, grid_unit) * grid_unit,)
+    args = (
         q,
         k_scratch,
         v_scratch,
@@ -486,13 +709,22 @@ def pair_sparse_prefill_into(
         out.stride(1),
         q8.stride(0),
         scale.stride(0),
+        int(xcd_ranges),
+    )
+    meta = dict(
         H=num_heads,
         D=head_dim,
         TOPK_P=max(16, triton.next_power_of_2(topk)),
         X=16 // k_scratch.element_size(),
         XCDS=_XCDS,
+        CHUNK=_CHUNK,
         OUT_QUANT=out_fp8,
         num_warps=1,
-        # Two waves per SIMD fit in 256 registers here; the default allocation runs one.
-        waves_per_eu=2,
     )
+    if xcd_ranges:
+        # Two waves per SIMD fit in 256 registers here; the default allocation runs one.
+        _sparse_prefill_pair_kernel[grid](*args, STEP64=False, waves_per_eu=2, **meta)
+        return
+    # Measured on MI350X: the round-robin chunks run best at one wave per SIMD, whose
+    # registers (VGPRs + AGPRs) hold Q for the 64-token step.
+    _sparse_prefill_pair_kernel[grid](*args, STEP64=True, waves_per_eu=1, **meta)
