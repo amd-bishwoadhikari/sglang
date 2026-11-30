@@ -325,6 +325,32 @@ def test_gluon_prefill_on_fp8_kv_matches_triton(
 @pytest.mark.skipif(
     gluon_prefill.pa_decode_gluon is None, reason="aiter Gluon paged attention"
 )
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_several_kv_heads_stay_on_triton_under_deterministic_inference(
+    monkeypatch, deterministic
+):
+    """The per-head kernels' split count and pair-or-decode choice follow the forward's
+    row count, so deterministic inference keeps several KV heads on Triton; one KV head
+    keeps its gate."""
+    monkeypatch.setattr(
+        gluon_prefill, "_deterministic_inference_enabled", lambda: deterministic
+    )
+
+    def gate(num_q_heads: int, num_kv_heads: int) -> bool:
+        q = torch.empty(4096, num_q_heads, 128, device="meta", dtype=torch.bfloat16)
+        kv = torch.empty(8192, num_kv_heads, 128, device="meta", dtype=FP8)
+        return gluon_prefill.can_use_gluon_prefill(
+            q, kv, kv, None, BLOCK, torch.tensor([8192]), None, 0.5, 0.5
+        )
+
+    assert gate(NUM_Q_HEADS, 1)
+    # tp2: 32 q heads over 2 KV heads per rank
+    assert gate(32, 2) == (not deterministic)
+
+
+@pytest.mark.skipif(
+    gluon_prefill.pa_decode_gluon is None, reason="aiter Gluon paged attention"
+)
 def test_sparse_prefill_hands_fp8_kv_scales_to_gluon(monkeypatch):
     """The model's sparse prefill must run the fp8 pool its Gluon gate admits at the
     pool's k/v scales, not at unit scale."""

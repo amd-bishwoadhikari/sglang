@@ -35,6 +35,7 @@ from sglang.srt.layers.attention.aiter_utils import (
     get_recommended_splits,
     pa_decode_gluon,
 )
+from sglang.srt.runtime_context import get_context, get_exec
 from sglang.srt.utils.device import async_h2d
 
 try:
@@ -410,6 +411,15 @@ def _kv_scale_tensor(scale: Optional[float], device: torch.device) -> torch.Tens
     return _scale_tensor(1.0 if scale is None else float(scale), device)
 
 
+def _deterministic_inference_enabled() -> bool:
+    # Standalone callers (kernel tests) have no published exec namespace and do not run
+    # deterministic inference.
+    return (
+        get_context().is_config_namespace_published("exec")
+        and get_exec().deterministic.enable_deterministic_inference
+    )
+
+
 def can_use_gluon_prefill(
     q: torch.Tensor,
     k_cache: Union[torch.Tensor, Nvfp4Cache],
@@ -443,7 +453,12 @@ def can_use_gluon_prefill(
             and _unit_or_none(v_scale)
         )
     # The gather requires an NHD pool with a unit head_dim stride, one KV head at a
-    # time; an fp8 pool's per-tensor k/v scales pass through to the kernel.
+    # time; an fp8 pool's per-tensor k/v scales pass through to the kernel. Several KV
+    # heads per rank (TP1, TP2) stay on Triton under deterministic inference: the
+    # decode kernel's split count and the pair-or-decode choice follow the forward's
+    # row count, so a row's output would depend on its batch mates. One KV head per
+    # rank (TP4, TP8) has the same dependence; its gate is unchanged here. NVFP4 above
+    # has no Triton path and keeps Gluon.
     fp8_kv = k_cache.dtype == _FP8_KV_DTYPE and v_cache.dtype == k_cache.dtype
     return (
         q.dim() == 3
@@ -452,6 +467,7 @@ def can_use_gluon_prefill(
         and v_cache.dim() == 3
         and v_cache.shape[1] == k_cache.shape[1]
         and q.shape[1] % k_cache.shape[1] == 0
+        and (k_cache.shape[1] == 1 or not _deterministic_inference_enabled())
         and k_cache.shape[2] == HEAD_DIM
         and v_cache.shape[2] == HEAD_DIM
         and q.dtype in (torch.bfloat16, torch.float16)
